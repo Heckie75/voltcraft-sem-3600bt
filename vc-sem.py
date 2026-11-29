@@ -1,0 +1,1069 @@
+#!/usr/bin/env python3
+
+import asyncio
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import PurePath
+from typing import Optional
+
+from bleak import BleakClient, BleakError, BleakScanner
+
+
+class SEMException(Exception):
+    pass
+
+
+class Logger:
+    LEVELS = {"DEBUG": 0, "INFO": 1, "WARN": 2, "ERROR": 3}
+
+    def __init__(self, level: int = 1) -> None:
+        self.level = level
+
+    def log(self, level: int, message: str) -> None:
+        if level >= self.level:
+            print(f"{self.names[level]}\t{message}", file=sys.stderr)
+
+    names = ("DEBUG", "INFO", "WARN", "ERROR")
+
+    def debug(self, message: str) -> None:
+        self.log(Logger.LEVELS["DEBUG"], message)
+
+    def info(self, message: str) -> None:
+        self.log(Logger.LEVELS["INFO"], message)
+
+    def warning(self, message: str) -> None:
+        self.log(Logger.LEVELS["WARN"], message)
+
+    def error(self, message: str) -> None:
+        self.log(Logger.LEVELS["ERROR"], message)
+
+
+LOGGER = Logger(Logger.LEVELS["WARN"])
+
+HANDLE_SUBSCRIBE_MEASURES = 19
+HANDLE_CMD = 24
+HANDLE_SUBSCRIBE_CMD = 25
+
+REQ_DATA_HOUR = 1
+REQ_DATA_MINUTE = 2
+REQ_SYNC = 3
+REQ_SWITCH = 4
+REQ_COUNTDOWN = 6
+REQ_SET_SCHEDULER = 12
+REQ_SCHEDULER = 14
+REQ_SET_STANDBY = 19
+REQ_STANDBY = 20
+REQ_SET_OVERLOAD = 21
+REQ_OVERLOAD = 22
+REQ_CONSUMTION = 23
+REQ_UPTIME = 24
+REQ_RESET = 25
+
+NOTIFIED_MEASUREMENT = 1
+NOTIFIED_SCHEDULER = 2
+NOTIFIED_COUNTDOWN = 4
+NOTIFIED_OVERLOAD = 8
+NOTIFIED_STANDBY = 16
+NOTIFIED_UPTIME = 32
+NOTIFIED_CONSUMTION = 64
+NOTIFIED_DATA = 128
+
+WEEKDAYS = "SMTWTFS"
+KNOWN_SEMS_FILE = os.path.expanduser("~/.known_sems")
+
+
+def calculate_secret(mac: str) -> int:
+    mask = (105, 76, 111, 103, 105, 99)
+    mac_bytes = [int(part, 16) for part in mac.split(":")]
+    secret = 0
+    for value, xor_value in zip(reversed(mac_bytes), mask):
+        secret += ((value ^ xor_value) & 0xff)
+    return secret
+
+
+def resolve_mac(identifier: str) -> tuple[str, str]:
+    if re.fullmatch(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}", identifier):
+        return identifier.upper(), ""
+
+    aliases = {}
+    if os.path.isfile(Known_sems_path()):
+        with open(Known_sems_path(), "r", encoding="utf-8") as handle:
+            for line in handle:
+                parts = line.strip().split(None, 1)
+                if len(parts) == 2:
+                    aliases[parts[0].upper()] = parts[1]
+
+    matches = [(mac, name) for mac, name in aliases.items()
+               if identifier.lower() in name.lower()]
+    if not matches:
+        raise SEMException(
+            f'Smart-energy-meter "{identifier}" is currently not known. '
+            f"Edit {Known_sems_path()} before using aliases.")
+    return matches[0]
+
+
+def Known_sems_path() -> str:
+    return KNOWN_SEMS_FILE
+
+
+class SEMState:
+    def __init__(self, mac: str, alias: str = "") -> None:
+        self.mac = mac
+        self.alias = alias
+        self.secret = calculate_secret(mac)
+        self.power = -1
+        self.countdown = -1
+        self.measurement = None
+        self.countdown_state = None
+        self.scheduler = [None] * 6
+        self.overload = None
+        self.standby = None
+        self.uptime = None
+        self.consumption = None
+        self.device = {}
+        self.data_hours = {}
+        self.data_minutes = {}
+
+
+class SEM(BleakClient):
+    DEVICE_NAME = "00002a00-0000-1000-8000-00805f9b34fb"
+    SERIAL = "00002a25-0000-1000-8000-00805f9b34fb"
+    FIRMWARE = "00002a26-0000-1000-8000-00805f9b34fb"
+    HARDWARE = "00002a27-0000-1000-8000-00805f9b34fb"
+    SOFTWARE = "00002a28-0000-1000-8000-00805f9b34fb"
+    VENDOR = "00002a29-0000-1000-8000-00805f9b34fb"
+
+    def __init__(self, address: str, state: SEMState) -> None:
+        super().__init__(
+            address,
+            disconnected_callback=self._disconnected,
+            timeout=30.0,
+            pair=False,
+        )
+        self.state = state
+        self._chars_by_handle = {}
+        self._measurement_char = None
+        self._command_char = None
+        self._notified = 0
+        self._notification_event = asyncio.Event()
+
+    def _disconnected(self, client) -> None:
+        LOGGER.warning(f"Device {self.state.mac} disconnected")
+
+    async def connect(self, **kwargs) -> bool:
+        LOGGER.info(f"Try to connect to {self.state.mac}")
+        last_error = None
+        for attempt in range(1, 4):
+            try:
+                await super().connect(**kwargs)
+                LOGGER.info(f"Successfully connected to {self.state.mac}")
+                await self._map_handles()
+                return self.is_connected
+            except BleakError as exc:
+                last_error = exc
+                LOGGER.warning(
+                    f"Connection attempt {attempt}/3 failed: {exc}")
+                await asyncio.sleep(1.0)
+        raise SEMException(
+            f"Could not discover GATT services on {self.state.mac}. "
+            f"Verify that the meter is powered, in range, and not already "
+            f"connected; BlueZ reported: {last_error}")
+
+    async def disconnect(self) -> None:
+        LOGGER.info(f"Disconnect from {self.state.mac}")
+        await super().disconnect()
+
+    async def _map_handles(self) -> None:
+        services = self.services
+        if services is None:
+            services = await self.get_services()
+        for characteristic in services.characteristics.values():
+            self._chars_by_handle[characteristic.handle] = characteristic
+
+        vendor_service = next(
+            (
+                service for service in services
+                if service.uuid.lower().startswith("0000fee0")
+            ),
+            None,
+        )
+        candidates = (
+            [
+                characteristic
+                for characteristic in services.characteristics.values()
+                if vendor_service is not None
+                and characteristic.service_uuid.lower()
+                == vendor_service.uuid.lower()
+            ]
+            if vendor_service is not None
+            else list(services.characteristics.values())
+        )
+        candidates.sort(key=lambda characteristic: characteristic.handle)
+
+        writable = [
+            characteristic
+            for characteristic in candidates
+            if any(
+                name in ("write", "write-without-response")
+                for name in characteristic.properties
+            )
+        ]
+        notify = [
+            characteristic
+            for characteristic in candidates
+            if any(
+                name in ("notify", "indicate")
+                for name in characteristic.properties
+            )
+        ]
+
+        if not writable:
+            raise SEMException(
+                "Could not find a writable characteristic for the meter")
+
+        command_candidates = [
+            characteristic
+            for characteristic in writable
+            if any(
+                name in ("notify", "indicate")
+                for name in characteristic.properties
+            )
+        ]
+        self._command_char = (
+            command_candidates[-1] if command_candidates
+            else writable[-1]
+        )
+
+        measurement_candidates = [
+            characteristic
+            for characteristic in notify
+            if characteristic != self._command_char
+        ]
+        self._measurement_char = (
+            measurement_candidates[0]
+            if measurement_candidates
+            else None
+        )
+
+        for characteristic in candidates:
+            LOGGER.debug(
+                f"GATT characteristic handle=0x{characteristic.handle:03x} "
+                f"uuid={characteristic.uuid} "
+                f"properties={','.join(characteristic.properties)}"
+            )
+
+    def _char(self, handle: int):
+        characteristic = self._chars_by_handle.get(handle)
+        if characteristic is None:
+            raise SEMException(
+                f"GATT characteristic handle 0x{handle:03x} was not found")
+        return characteristic
+
+    def _notify(self, characteristic, data: bytearray) -> None:
+        payload = bytes(data)
+        handle = characteristic.handle
+        LOGGER.debug(
+            f"<<< Notification handle = 0x{handle:03x} "
+            f"value: {' '.join(f'{b:02x}' for b in payload)}")
+
+        is_measurement = (
+            self._measurement_char is not None
+            and (
+                characteristic.handle == self._measurement_char.handle
+                or characteristic.uuid.lower()
+                == self._measurement_char.uuid.lower()
+            )
+        )
+        is_command = (
+            self._command_char is not None
+            and (
+                characteristic.handle == self._command_char.handle
+                or characteristic.uuid.lower() == self._command_char.uuid.lower()
+            )
+        )
+
+        if not is_measurement and not is_command:
+            LOGGER.debug(
+                f"Ignoring notification from unknown characteristic "
+                f"0x{handle:03x}")
+            return
+
+        if is_measurement and len(payload) == 16:
+            self._parse_measurement(payload)
+            self._notified |= NOTIFIED_MEASUREMENT
+        elif is_command and payload:
+            command = payload[0]
+            if command == REQ_SCHEDULER and len(payload) == 8:
+                self._parse_scheduler(payload)
+                self._notified |= NOTIFIED_SCHEDULER
+            elif command == REQ_COUNTDOWN and len(payload) == 4:
+                self._parse_countdown(payload)
+                self._notified |= NOTIFIED_COUNTDOWN
+            elif command == REQ_OVERLOAD and len(payload) == 4:
+                self._parse_overload(payload)
+                self._notified |= NOTIFIED_OVERLOAD
+            elif command == REQ_STANDBY and len(payload) == 4:
+                self._parse_standby(payload)
+                self._notified |= NOTIFIED_STANDBY
+            elif command == REQ_UPTIME and len(payload) == 4:
+                self.state.uptime = payload[1] | payload[2] << 8 | payload[3] << 16
+                self._notified |= NOTIFIED_UPTIME
+            elif command == REQ_CONSUMTION and len(payload) == 17:
+                self.state.consumption = int.from_bytes(payload[13:17], "little")
+                self._notified |= NOTIFIED_CONSUMTION
+            elif command in (REQ_DATA_HOUR, REQ_DATA_MINUTE):
+                self._parse_data(payload)
+                self._notified |= NOTIFIED_DATA
+        self._notification_event.set()
+
+    async def subscribe(self, handle: int) -> None:
+        if handle == HANDLE_SUBSCRIBE_MEASURES:
+            characteristic = self._measurement_char
+        else:
+            characteristic = self._command_char
+        if characteristic is None:
+            raise SEMException(
+                "Could not find the notification characteristic for the meter")
+        await self.start_notify(characteristic, self._notify)
+
+    async def write_command(self, payload: bytes) -> None:
+        characteristic = self._command_char
+        if characteristic is None:
+            raise SEMException(
+                "Could not find the writable command characteristic")
+        LOGGER.debug(
+            f">>> char-write-req 0x{characteristic.handle:03x} "
+            f"{payload.hex(' ')}")
+        await self.write_gatt_char(characteristic, payload, response=True)
+        await asyncio.sleep(0.1)
+
+    async def wait_notifications(self, mask: int, timeout: float = 3.0) -> int:
+        end = asyncio.get_running_loop().time() + timeout
+        while self._notified & mask != mask:
+            self._notification_event.clear()
+            remaining = end - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(self._notification_event.wait(), remaining)
+            except asyncio.TimeoutError:
+                break
+        return self._notified
+
+    async def sync(self) -> None:
+        now = datetime.now()
+        year_low = now.year & 0xff
+        year_high = now.year >> 8
+        secret = self.state.secret
+        payload = bytes((REQ_SYNC, year_low, year_high, now.month,
+                         now.day, now.hour, now.minute, now.second,
+                         secret & 0xff, secret >> 8))
+        await self.write_command(payload)
+
+    async def switch(self, active: bool) -> None:
+        await self.write_command(bytes((REQ_SWITCH, 1 if active else 0)))
+        self.state.power = 1 if active else 0
+
+    async def capture_measurement(self) -> Optional[dict]:
+        self._notified &= ~NOTIFIED_MEASUREMENT
+        await self.wait_notifications(NOTIFIED_MEASUREMENT)
+        return self.state.measurement
+
+    def _parse_measurement(self, payload: bytes) -> None:
+        def value(n_index: int, n100_index: int, digits_index: int) -> float:
+            n = int(f"{payload[n_index]:02x}", 10)
+            n100 = int(f"{payload[n100_index]:02x}", 10)
+            digits = int(f"{payload[digits_index]:02x}", 10)
+            return (n100 * 100 + n) / (10 ** (4 - digits))
+
+        self.state.power = payload[0] & 1
+        self.state.countdown = (payload[0] & 2) >> 1
+        self.state.measurement = {
+            "power": self.state.power,
+            "countdown": self.state.countdown,
+            "voltage": value(3, 2, 1),
+            "ampere": value(6, 5, 4),
+            "watts": value(9, 8, 7),
+            "factor": value(12, 11, 10),
+            "frequency": value(15, 14, 13),
+        }
+
+    def _parse_scheduler(self, payload: bytes) -> None:
+        index = payload[1]
+        if not 0 <= index < 6:
+            return
+        daymask = "".join(
+            day if payload[3] & (1 << i) else "_"
+            for i, day in enumerate(WEEKDAYS))
+        self.state.scheduler[index] = {
+            "id": index + 1,
+            "active": payload[3] >> 7,
+            "start_time": f"{payload[4] & 127:02d}:{payload[5]:02d}",
+            "start_action": payload[4] >> 7,
+            "stop_time": f"{payload[6] & 127:02d}:{payload[7]:02d}",
+            "stop_action": payload[6] >> 7,
+            "weekdays": daymask,
+        }
+
+    def _parse_countdown(self, payload: bytes) -> None:
+        hours = payload[1] & 127
+        minutes = payload[2]
+        seconds = payload[3]
+        self.state.countdown_state = {
+            "active": payload[1] != 0 or payload[2] != 0 or payload[3] != 0,
+            "action": payload[1] >> 7,
+            "remaining": f"{hours:02d}:{minutes:02d}:{seconds:02d}",
+        }
+
+    def _parse_overload(self, payload: bytes) -> None:
+        self.state.overload = {
+            "threshold": payload[2] | payload[3] << 8,
+            "turnoff": (payload[1] & 128) >> 7,
+            "alarm": (payload[1] & 64) >> 6,
+        }
+
+    def _parse_standby(self, payload: bytes) -> None:
+        threshold = payload[2] | payload[3] << 8
+        self.state.standby = {
+            "threshold": threshold / 1000.0,
+            "active": (payload[1] & 128) >> 7,
+        }
+
+    def _parse_data(self, payload: bytes) -> None:
+        if len(payload) < 5:
+            return
+        command = payload[0]
+        record = payload[1] | payload[2] << 8
+        count = payload[3]
+        if len(payload) < 4 + count * 2:
+            return
+        now = datetime.now()
+        base = int(now.timestamp() // (60 if command == REQ_DATA_MINUTE else 3600))
+        for i in range(count):
+            value = (payload[4 + i * 2] | payload[5 + i * 2] << 8) / 10.0
+            index = base - record - count + i
+            if command == REQ_DATA_HOUR:
+                self.state.data_hours[index] = value
+            else:
+                self.state.data_minutes[index] = value
+
+    async def request_scheduler(self, index: int) -> None:
+        self._notified &= ~NOTIFIED_SCHEDULER
+        await self.write_command(bytes((REQ_SCHEDULER, index, 0, 5)))
+        await self.wait_notifications(NOTIFIED_SCHEDULER)
+
+    async def set_scheduler(self, index: int, active: bool, start: str,
+                            start_action: bool, stop: str,
+                            stop_action: bool, weekdays: str) -> None:
+        week = 0
+        for i, day in enumerate(WEEKDAYS):
+            if i < len(weekdays) and weekdays[i] == day:
+                week |= 1 << i
+        start_minutes = parse_clock(start)
+        stop_minutes = parse_clock(stop)
+        payload = bytes((
+            REQ_SET_SCHEDULER, index, 0,
+            week | (1 if active else 0) << 7,
+            (start_minutes // 60) | (1 if start_action else 0) << 7,
+            start_minutes % 60,
+            (stop_minutes // 60) | (1 if stop_action else 0) << 7,
+            stop_minutes % 60,
+        ))
+        await self.write_command(payload)
+
+    async def set_countdown(self, action: bool, runtime: str) -> None:
+        minutes = parse_clock(runtime)
+        payload = bytes((
+            REQ_COUNTDOWN,
+            (minutes // 60) | (1 if action else 0) << 7,
+            minutes % 60,
+        ))
+        await self.write_command(payload)
+
+    async def request_countdown(self) -> None:
+        await self.capture_measurement()
+        if self.state.countdown == 1:
+            await self.capture_notification(NOTIFIED_COUNTDOWN)
+
+    async def capture_notification(self, mask: int) -> int:
+        self._notified &= ~mask
+        return self._notified
+
+    async def set_overload(self, threshold: int = 0,
+                           turnoff: bool = False, alarm: bool = False) -> None:
+        threshold = min(max(threshold, 0), 3699)
+        payload = bytes((
+            REQ_SET_OVERLOAD,
+            (1 if turnoff else 0) << 7 | (1 if alarm else 0) << 6,
+            threshold & 0xff,
+            threshold >> 8,
+        ))
+        await self.write_command(payload)
+
+    async def request_overload(self) -> None:
+        await self.capture_notification(NOTIFIED_OVERLOAD)
+        await self.write_command(bytes((REQ_OVERLOAD,)))
+        await self.wait_notifications(NOTIFIED_OVERLOAD)
+
+    async def set_standby(self, threshold: float = 0,
+                          active: bool = False) -> None:
+        threshold_raw = 0 if threshold <= 0 else min(int(threshold * 1000), 9999)
+        payload = bytes((
+            REQ_SET_STANDBY,
+            (1 if active else 0) << 7,
+            threshold_raw & 0xff,
+            threshold_raw >> 8,
+        ))
+        await self.write_command(payload)
+
+    async def request_standby(self) -> None:
+        await self.capture_notification(NOTIFIED_STANDBY)
+        await self.write_command(bytes((REQ_STANDBY,)))
+        await self.wait_notifications(NOTIFIED_STANDBY)
+
+    async def request_uptime(self) -> None:
+        await self.capture_notification(NOTIFIED_UPTIME)
+        await self.write_command(bytes((REQ_UPTIME,)))
+        await self.wait_notifications(NOTIFIED_UPTIME)
+
+    async def request_consumption(self) -> None:
+        await self.capture_notification(NOTIFIED_CONSUMTION)
+        await self.write_command(bytes((REQ_CONSUMTION,)))
+        await self.wait_notifications(NOTIFIED_CONSUMTION)
+
+    async def reset_data(self) -> None:
+        await self.write_command(bytes((REQ_RESET,)))
+        self.state.uptime = 0
+        self.state.consumption = 0
+
+    async def request_device(self) -> None:
+        values = (
+            ("name", SEM.DEVICE_NAME),
+            ("serial", SEM.SERIAL),
+            ("firmware", SEM.FIRMWARE),
+            ("hardware", SEM.HARDWARE),
+            ("software", SEM.SOFTWARE),
+            ("vendor", SEM.VENDOR),
+        )
+        for name, uuid in values:
+            raw = await self.read_gatt_char(uuid)
+            self.state.device[name] = bytes(raw).split(b"\0", 1)[0].decode(
+                "utf-8", errors="replace")
+
+
+def parse_clock(value: str) -> int:
+    if re.fullmatch(r"\+[0-9]+", value):
+        return int(value[1:])
+    match = re.fullmatch(r"([0-2][0-9]):([0-5][0-9])", value)
+    if not match:
+        raise SEMException(f"Invalid time: {value}")
+    hours = int(match.group(1))
+    minutes = int(match.group(2))
+    if hours > 23:
+        raise SEMException(f"Invalid time: {value}")
+    return hours * 60 + minutes
+
+
+def split_commands(argv: list[str]) -> list[list[str]]:
+    commands = []
+    current = []
+    for arg in argv:
+        if arg.startswith("--"):
+            if current:
+                commands.append(current)
+                current = []
+            current.append(arg[2:])
+        else:
+            current.append(arg)
+    if current:
+        commands.append(current)
+    return commands
+
+
+HELP = {
+    "sync": "--sync                             - synchronize time",
+    "on": "--on                               - turn on socket",
+    "off": "--off                              - turn off socket",
+    "toggle": "--toggle                           - toggle socket",
+    "status": "--status                           - get status",
+    "measure": "--measure [<s>]                    - take measurements",
+    "header": "--header <measure|data>            - print a header",
+    "uptime": "--uptime                           - query power-on uptime",
+    "consumption": "--consumption                      - query power-on consumption",
+    "total": "--total                            - query uptime and consumption",
+    "data": "--data <hour|min> [range...]       - query recorded data",
+    "reset": "--reset                            - reset recorded data",
+    "scheduler": "--scheduler [1-6|reset] ...        - query or set a scheduler",
+    "countdown": "--countdown [on|off] <time>        - set or query countdown",
+    "overload": "--overload [watts] [warn|off]      - set or query overload",
+    "standby": "--standby [watts] [warn|off]       - set or query standby",
+    "device": "--device                           - request device metadata",
+    "print": "--print                            - print gathered information",
+    "json": "--json                             - print gathered information as JSON",
+    "dump": "--dump                             - request all information",
+    "sleep": "--sleep <n>                        - pause for n seconds",
+    "verbose": "--verbose                          - enable verbose logging",
+    "debug": "--debug                            - enable debug logging",
+    "help": "--help [command]                   - print help",
+}
+
+
+def print_help(command: Optional[str] = None) -> None:
+    if command:
+        print(HELP.get(command, f"Unknown command <{command}>."),
+              file=sys.stderr)
+        return
+    print("Usage: <mac/alias> --<command1> [parameters...] --<command2>",
+          file=sys.stderr)
+    print("\nBasic commands:", file=sys.stderr)
+    for name in ("on", "off", "toggle", "status"):
+        print(HELP[name], file=sys.stderr)
+    print("\nOther commands:", file=sys.stderr)
+    for name in ("scheduler", "countdown", "overload", "standby", "uptime",
+                 "consumption", "total", "measure", "data", "reset",
+                 "device", "sync", "print", "json", "dump", "sleep",
+                 "verbose", "debug", "help"):
+        print(HELP[name], file=sys.stderr)
+
+
+class CommandExecutor:
+    def __init__(self, sem: SEM) -> None:
+        self.sem = sem
+        self.initialized_notifications = False
+
+    async def init(self) -> None:
+        if not self.sem.is_connected:
+            await self.sem.connect()
+        await self.sem.sync()
+
+    async def init_command_notifications(self) -> None:
+        await self.init()
+        if not self.initialized_notifications:
+            await self.sem.subscribe(HANDLE_SUBSCRIBE_CMD)
+            self.initialized_notifications = True
+
+    async def execute(self, command: list[str]) -> None:
+        name = command[0]
+        args = command[1:]
+
+        if name == "sync":
+            await self.init()
+        elif name in ("on", "off"):
+            await self.init()
+            await self.sem.switch(name == "on")
+        elif name == "toggle":
+            await self.init_command_notifications()
+            await self.sem.subscribe(HANDLE_SUBSCRIBE_MEASURES)
+            measurement = await self.sem.capture_measurement()
+            if measurement:
+                await self.sem.switch(measurement["power"] == 0)
+        elif name == "status":
+            await self.init_command_notifications()
+            await self.sem.subscribe(HANDLE_SUBSCRIBE_MEASURES)
+            measurement = await self.sem.capture_measurement()
+            if measurement:
+                print_measurement(measurement)
+        elif name == "measure":
+            await self.init_command_notifications()
+            await self.sem.subscribe(HANDLE_SUBSCRIBE_MEASURES)
+            duration = int(args[0]) if args else -1
+            end = time.time() + duration if duration >= 0 else None
+            print("Timestamp\tPower\tCountdown\tVolt (V)\tAmpere (A)\t"
+                  "Watt (W)\tFrequency (Hz)\tPower factor")
+            if duration == 0:
+                measurement = await self.sem.capture_measurement()
+                if measurement:
+                    print_measurement_csv(measurement)
+            while duration != 0 and (end is None or time.time() < end):
+                measurement = await self.sem.capture_measurement()
+                if measurement:
+                    print_measurement_csv(measurement)
+                await asyncio.sleep(0.2)
+        elif name == "uptime":
+            await self.init_command_notifications()
+            await self.sem.request_uptime()
+            print_uptime(self.sem.state)
+        elif name == "consumption":
+            await self.init_command_notifications()
+            await self.sem.request_consumption()
+            print_consumption(self.sem.state)
+        elif name == "total":
+            await self.init_command_notifications()
+            await self.sem.request_uptime()
+            await self.sem.request_consumption()
+            print_uptime(self.sem.state)
+            print_consumption(self.sem.state)
+            print_consumption_summary(self.sem.state)
+        elif name == "overload":
+            await self.init_command_notifications()
+            if not args:
+                await self.sem.request_overload()
+                print_overload(self.sem.state)
+            elif len(args) == 1 and args[0].lower() == "off":
+                await self.sem.set_overload(0, False, False)
+            elif args:
+                threshold = int(args[0])
+                action = args[1] if len(args) > 1 else "warn"
+                alarm = len(args) > 2 and args[2].lower() == "alarm"
+                await self.sem.set_overload(
+                    threshold, action == "off", alarm or action == "alarm")
+        elif name == "standby":
+            await self.init_command_notifications()
+            if not args:
+                await self.sem.request_standby()
+                print_standby(self.sem.state)
+            elif args == ["off"]:
+                await self.sem.set_standby(0, False)
+            elif len(args) == 2:
+                await self.sem.set_standby(
+                    float(args[0]), args[1].lower() == "off")
+        elif name == "countdown":
+            await self.init_command_notifications()
+            if not args:
+                await self.sem.request_countdown()
+                print_countdown(self.sem.state)
+            elif args == ["reset"]:
+                await self.init()
+                await self.sem.set_countdown(False, "00:00")
+            elif len(args) == 2:
+                await self.init()
+                runtime = args[1]
+                if runtime.startswith("+"):
+                    runtime_minutes = int(runtime[1:])
+                    runtime = f"{runtime_minutes // 60:02d}:{runtime_minutes % 60:02d}"
+                else:
+                    now = datetime.now()
+                    target = parse_clock(runtime)
+                    runtime_minutes = (1440 + target - now.hour * 60 - now.minute) % 1440
+                    runtime = f"{runtime_minutes // 60:02d}:{runtime_minutes % 60:02d}"
+                await self.sem.set_countdown(args[0].lower() == "on", runtime)
+        elif name == "scheduler":
+            await self.init_command_notifications()
+            if not args:
+                for i in range(6):
+                    await self.sem.request_scheduler(i)
+                    print_scheduler(self.sem.state, i)
+            elif len(args) == 1 and args[0] == "reset":
+                for i in range(6):
+                    await self.sem.set_scheduler(
+                        i, False, "00:00", False, "00:00", False, "_______")
+            elif len(args) >= 1:
+                index = int(args[0]) - 1
+                if len(args) == 1:
+                    await self.sem.request_scheduler(index)
+                    print_scheduler(self.sem.state, index)
+                elif len(args) == 2:
+                    await self.sem.request_scheduler(index)
+                elif len(args) >= 5:
+                    active = True
+                    weekdays = args[5] if len(args) >= 6 else "_______"
+                    await self.sem.set_scheduler(
+                        index, active,
+                        calculate_relative_time(args[2]),
+                        args[1].lower() == "on",
+                        calculate_relative_time(args[4], args[2]),
+                        args[3].lower() == "on",
+                        weekdays)
+        elif name == "data":
+            await self.init_command_notifications()
+            await execute_data(self.sem, args)
+        elif name == "reset":
+            await self.init()
+            await self.sem.reset_data()
+        elif name == "device":
+            await self.init()
+            await self.sem.request_device()
+            print_device(self.sem)
+        elif name == "print":
+            print_sem(self.sem)
+        elif name == "json":
+            print(json.dumps(json_sem(self.sem), indent=2))
+        elif name == "dump":
+            await self.init_command_notifications()
+            await self.sem.request_device()
+            await self.sem.request_uptime()
+            await self.sem.request_consumption()
+            await self.sem.request_overload()
+            await self.sem.request_standby()
+            for i in range(6):
+                await self.sem.request_scheduler(i)
+            await self.sem.subscribe(HANDLE_SUBSCRIBE_MEASURES)
+            await self.sem.capture_measurement()
+            print_sem(self.sem)
+        elif name == "sleep":
+            await asyncio.sleep(int(args[0]) if args else 0)
+        elif name == "verbose":
+            LOGGER.level = Logger.LEVELS["INFO"]
+        elif name == "debug":
+            LOGGER.level = Logger.LEVELS["DEBUG"]
+        elif name == "header":
+            if args and args[0] == "measure":
+                print("Timestamp\tPower\tCountdown\tVolt (V)\tAmpere (A)\t"
+                      "Watt (W)\tFrequency (Hz)\tPower factor")
+            elif args and args[0] == "data":
+                print("Timestamp\tWatt (Wh)")
+        elif name == "help":
+            print_help(args[0] if args else None)
+        else:
+            print_help()
+            raise SEMException(f"Unknown command <{name}>")
+
+
+def calculate_relative_time(value: str, base: str = "00:00") -> str:
+    if value.startswith("+"):
+        base_minutes = parse_clock(base)
+        minutes = base_minutes + int(value[1:])
+        return f"{(minutes // 60) % 24:02d}:{minutes % 60:02d}"
+    return value
+
+
+async def execute_data(sem: SEM, args: list[str]) -> None:
+    if not args or args[0] not in ("hour", "min"):
+        raise SEMException("Usage: --data <hour|min> [range...]")
+    scope = REQ_DATA_HOUR if args[0] == "hour" else REQ_DATA_MINUTE
+    now = datetime.now()
+
+    if scope == REQ_DATA_HOUR:
+        last_complete = int(now.timestamp()) // 3600 * 3600
+        if len(args) == 1:
+            start = last_complete - 24 * 3600
+            end = last_complete
+        elif args[1] == "all":
+            start = last_complete - 89 * 24 * 3600
+            end = last_complete
+        elif args[1].startswith("-") and args[1][1:].isdigit():
+            start = last_complete + int(args[1]) * 3600
+            end = start + 3600
+        else:
+            raise SEMException("Invalid hourly data range")
+        unit_seconds = 3600
+    else:
+        last_complete = int(now.timestamp()) // 60 * 60
+        if len(args) == 1:
+            start = last_complete - 60 * 60
+            end = last_complete
+        elif args[1] == "all":
+            start = last_complete - 48 * 3600
+            end = last_complete
+        elif args[1].startswith("-") and args[1][1:].isdigit():
+            start = last_complete + int(args[1]) * 3600
+            end = start + 3600
+        else:
+            raise SEMException("Invalid minute data range")
+        unit_seconds = 60
+
+    if start < now.timestamp() - (89 * 86400 if scope == REQ_DATA_HOUR else 48 * 3600):
+        raise SEMException("Begin is out of supported range")
+
+    shift = max(0, int((now.timestamp() - end) / unit_seconds))
+    while shift >= 0:
+        count = min(8, max(1, int((end - start) / unit_seconds)))
+        sem._notified &= ~NOTIFIED_DATA
+        await sem.write_command(bytes((
+            scope, shift & 0xff, (shift >> 8) & 0xff, count)))
+        await sem.wait_notifications(NOTIFIED_DATA)
+        shift -= count
+        if count == 0:
+            break
+        start += count * unit_seconds
+        if start >= end:
+            break
+
+    data = sem.state.data_hours if scope == REQ_DATA_HOUR else sem.state.data_minutes
+    for index in sorted(data):
+        timestamp = index * unit_seconds
+        print(f"{datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M:%S')}\t"
+              f"{data[index]}")
+
+
+def print_measurement(measurement: dict) -> None:
+    print("\tStatus:")
+    print("\t  Power:\t", "on" if measurement["power"] == 1 else "off")
+    print("\t  Countdown:\t", "on" if measurement["countdown"] == 1 else "off")
+    print(f"\t  Voltage:\t{measurement['voltage']} VAC")
+    print(f"\t  Ampere:\t{measurement['ampere']} A")
+    print(f"\t  Watts:\t{measurement['watts']} W")
+    print(f"\t  Frequency:\t{measurement['frequency']} Hz")
+    print(f"\t  Power factor:\t{measurement['factor']}")
+
+
+def print_measurement_csv(measurement: dict) -> None:
+    print(
+        f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\t"
+        f"{measurement['power']}\t{measurement['countdown']}\t"
+        f"{measurement['voltage']}\t{measurement['ampere']}\t"
+        f"{measurement['watts']}\t{measurement['frequency']}\t"
+        f"{measurement['factor']}")
+
+
+def print_scheduler(state: SEMState, index: int) -> None:
+    scheduler = state.scheduler[index]
+    if not scheduler:
+        return
+    print(f"\tScheduler {index + 1}:")
+    print("\t  Active:\t", "on" if scheduler["active"] else "off")
+    print("\t  Begin:\t", scheduler["start_time"],
+          "turn", "on" if scheduler["start_action"] else "off")
+    print("\t  End:\t", scheduler["stop_time"],
+          "turn", "on" if scheduler["stop_action"] else "off")
+    print("\t  Weekdays:\t", scheduler["weekdays"])
+
+
+def print_countdown(state: SEMState) -> None:
+    countdown = state.countdown_state
+    if countdown:
+        print("\tCountdown:", "on")
+        print("\t  Action:\t", "on" if countdown["action"] else "off")
+        print("\t  Remaining:\t", countdown["remaining"])
+
+
+def print_overload(state: SEMState) -> None:
+    value = state.overload
+    if value:
+        print("\tOverload:")
+        print("\t  Threshold:\t", value["threshold"], "W")
+        print("\t  Action:\t", "turn off" if value["turnoff"] else "LED")
+        print("\t  Alarm:\t", "yes" if value["alarm"] else "no")
+
+
+def print_standby(state: SEMState) -> None:
+    value = state.standby
+    if value:
+        print("\tStandby:")
+        print("\t  Threshold:\t", value["threshold"], "W")
+        print("\t  Action:\t", "turn off" if value["active"] else "LED")
+
+
+def print_uptime(state: SEMState) -> None:
+    if state.uptime is not None:
+        days, minutes = divmod(state.uptime, 1440)
+        print(f"\tUptime:\t{days} days, {minutes // 60:02d}:{minutes % 60:02d}")
+
+
+def print_consumption(state: SEMState) -> None:
+    if state.consumption is not None:
+        print(f"\tConsumption:\t{state.consumption / 1000.0} kWh")
+
+
+def print_consumption_summary(state: SEMState) -> None:
+    if state.consumption is not None and state.uptime:
+        avg = round(10 * state.consumption / (state.uptime / 60.0)) / 10.0
+        estimated_year = round(525600 * state.consumption / 1000.0 / state.uptime)
+        print(f"\tAvg. consumption:\t{avg} Wh")
+        print(f"\tEst. per year:\t{estimated_year} kWh")
+
+
+def print_device(sem: SEM) -> None:
+    state = sem.state
+    print("\tMac:\t", state.mac)
+    for name in ("name", "vendor", "serial", "firmware", "hardware", "software"):
+        print(f"\tDevice {name}: \t{state.device.get(name, '')}")
+    print(f"\tDevice secret:\t0x{state.secret & 0xffff:04x}")
+    print("\tAlias:\t", state.alias)
+
+
+def json_sem(sem: SEM) -> dict:
+    state = sem.state
+    return {
+        "device": {
+            "mac": state.mac,
+            "name": state.device.get("name"),
+            "vendor": state.device.get("vendor"),
+            "serial": state.device.get("serial"),
+            "firmware": state.device.get("firmware"),
+            "hardware": state.device.get("hardware"),
+            "software": state.device.get("software"),
+            "secret": f"0x{state.secret & 0xffff:04x}",
+            "alias": state.alias,
+        },
+        "status": state.measurement,
+        "uptime": state.uptime,
+        "consumption": state.consumption,
+        "schedulers": [value for value in state.scheduler if value],
+        "countdown": state.countdown_state,
+        "overload": state.overload,
+        "standby": state.standby,
+    }
+
+
+def print_sem(sem: SEM) -> None:
+    state = sem.state
+    if state.device:
+        print("\tDevice name:\t", state.device.get("name", ""))
+    if state.measurement:
+        print_measurement(state.measurement)
+    print_uptime(state)
+    print_consumption(state)
+    print_consumption_summary(state)
+    for i in range(6):
+        print_scheduler(state, i)
+    print_countdown(state)
+    print_overload(state)
+    print_standby(state)
+
+
+async def find_device(address: str, timeout: float = 5.0):
+    LOGGER.info(f"Scanning for {address}")
+    found = None
+
+    def callback(device, advertising_data):
+        nonlocal found
+        if found is None and device.address.upper() == address.upper():
+            found = device
+
+    async with BleakScanner(callback) as scanner:
+        loop = asyncio.get_running_loop()
+        end = loop.time() + timeout
+        while found is None and loop.time() < end:
+            await asyncio.sleep(0.1)
+
+    device = found
+    if device is None:
+        raise SEMException(f"Could not find Bluetooth device {address}")
+    return device
+
+
+async def async_main(argv: list[str]) -> int:
+    if not argv:
+        print_help()
+        return 1
+
+    if argv[0].startswith("--"):
+        if argv[0] == "--help" or argv[0] == "---help":
+            print_help(argv[1] if len(argv) > 1 else None)
+            return 1
+
+    identifier = argv[0]
+    mac, alias = resolve_mac(identifier)
+    state = SEMState(mac, alias)
+
+    ble_device = await find_device(mac)
+    sem = SEM(ble_device, state)
+    executor = CommandExecutor(sem)
+
+    try:
+        for command in split_commands(argv[1:]):
+            await executor.execute(command)
+    finally:
+        if sem.is_connected:
+            await sem.disconnect()
+    return 0
+
+
+def main() -> int:
+    try:
+        return asyncio.run(async_main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        LOGGER.warning("Interrupted")
+        return 130
+    except (SEMException, BleakError, OSError, ValueError) as exc:
+        LOGGER.error(str(exc))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
