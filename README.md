@@ -1,37 +1,6 @@
 # voltcraft-sem-3600bt
 _"A full-features shell script in order to manage Voltcrafts's bluetooth smart energy meter, switch and scheduler with Linux and Raspberry Pi"_
 
-## Python implementation
-
-The native Python implementation uses [Bleak](https://github.com/hbldh/bleak) and
-does not require or invoke `gatttool`.
-
-### Platform status
-
-The Python implementation is known to work under Windows.
-
-It currently has problems under Linux and Raspberry Pi OS with the BlueZ
-Bluetooth stack. Investigations showed that the BLE link itself is established
-and an MTU exchange succeeds, but BlueZ loses the connection during GATT
-service discovery before the meter's vendor characteristics can be resolved.
-The meter then terminates the connection with
-`Remote User Terminated Connection`. This happened with Bleak 0.22.3, 2.1.1,
-and 3.0.2, and with both cached and fresh GATT discovery. Direct BlueZ
-`Device1.Connect` requests showed the same unresolved `ServicesResolved` state.
-Raw GATT discovery was therefore not an application-code or
-`gatttool`-fallback issue.
-
-The original Expect implementation continues to work under Linux and Raspberry
-Pi OS because it uses the meter's known numeric GATT handles directly and does
-not perform a full BlueZ GATT service discovery.
-
-Install the dependency and run the script:
-
-```
-$ python3 -m pip install -r requirements.txt
-$ ./vc-sem.py Lamp --status
-```
-
 The Voltcraft SEM-3600BT is a remote 230V switch and smart energy meter. It was sold by *Conrad Elektronik* in Germany a few years ago. For details take a look at [Amazon's](https://www.amazon.de/Voltcraft-SEM-3600BT-Energiekosten-Messger%C3%A4t-Bluetooth%C2%AE-Schnittstelle-Darstellung/dp/B00IWS7V8G). In other countries it is probably known as "Wittech WiTenergy E100".
 
 In comparison to many remote switches which use the 433MHz band the SEM-3600BT is based on bluetooth v4.0. The advantage is that there is no need to have additional hardware, e.g. via GPIO connected sender/receiver. 
@@ -47,9 +16,15 @@ Voltcraft SEM-3600BT / Wittech WiTenergy E100 has the following features:
 For official manual by Voltcraft visit [Conrad](http://www.produktinfo.conrad.com/datenblaetter/675000-699999/684997-an-01-ml-VOLTCRAFT_SEM_3600BT_SMART_E_de_en_fr_nl.pdf)
 
 
-## Getting started
+## Expect / gatttool implementation
 
-### 1. Check pre-conditions
+The original `vc-sem.exp` implementation uses `expect` and the `gatttool`
+interactive client from the BlueZ Bluetooth stack. It is the recommended
+implementation for Linux and Raspberry Pi OS.
+
+### Getting started
+
+#### 1. Check pre-conditions
 
 Install `expect`:
 ```
@@ -65,7 +40,7 @@ Usage:
 
 ```
 
-### 2. Discover the MAC address of the smart energy meter
+#### 2. Discover the MAC address of the smart energy meter
 
 ```
 $ sudo hcitool lescan
@@ -76,12 +51,12 @@ D0:39:72:BB:AE:EC WiT Power Meter
 
 The devices are called "WiT Power Meter". Since I have two of these, there are two mac addresses
 
-### 3. Pair bluetooth
+#### 3. Pair bluetooth
 
 There is no need to pair device.
 
 
-### 4. Aliases
+#### 4. Aliases
 For convenience reasons I recommend to use aliases. Instead of entering the bluetooth mac address each time you want to run the script, you can call the script by using meaningful names.
 
 The script tries to read a file called `.known_sems` which must be located in your home folder. It is a text file with two columns:
@@ -112,9 +87,45 @@ You don't even have to write the whole alias. This works as well:
 $ ./vc-sem.exp Lam --sync
 ```
 
-## Getting help
+## Python implementation
 
-In order to get an overview of the full feature set enter the following:
+The native `vc-sem.py` implementation uses [Bleak](https://github.com/hbldh/bleak)
+for Bluetooth communication and does not require or invoke `gatttool`.
+
+### Platform status
+
+The Python implementation is known to work under Windows.
+
+It currently has problems under Linux and Raspberry Pi OS with the BlueZ
+Bluetooth stack. Investigations showed that the BLE link itself is established
+and an MTU exchange succeeds, but BlueZ loses the connection during GATT
+service discovery before the meter's vendor characteristics can be resolved.
+The meter then terminates the connection with
+`Remote User Terminated Connection`. This happened with Bleak 0.22.3, 2.1.1,
+and 3.0.2, and with both cached and fresh GATT discovery. Direct BlueZ
+`Device1.Connect` requests showed the same unresolved `ServicesResolved` state.
+This is a BlueZ/meter interoperability problem, not an application fallback
+to `gatttool`; `vc-sem.py` does not invoke `gatttool`.
+
+### Installation
+
+Install the Python dependency:
+
+```
+$ python3 -m pip install -r requirements.txt
+```
+
+Run the Python implementation with a MAC address or alias from `~/.known_sems`:
+
+```
+$ python vc-sem.py D0:39:72:BB:AE:EC --status
+$ python vc-sem.py Lamp --measure
+```
+
+## Command reference
+
+The command-line syntax is shared by both implementations. For the Expect
+version, enter:
 ```
 $ ./vc-sem.exp ---help
 Usage: <mac/alias> --<command1> <parameters...> --<command2>
@@ -215,6 +226,12 @@ Other commands:
  --verbose                          - print information about processing
  --debug                            - print actions in gatttool
  --help [<command>]                 - print general help or help for specific command
+```
+
+For the Python version, enter:
+
+```
+$ python vc-sem.py --help
 ```
 
 You get specific help for a command if you ask for it explicitly:

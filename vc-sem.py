@@ -6,8 +6,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timedelta
-from pathlib import PurePath
+from datetime import datetime
 from typing import Optional
 
 from bleak import BleakClient, BleakError, BleakScanner
