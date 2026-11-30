@@ -484,9 +484,9 @@ class SEM(BleakClient):
         await self.write_command(payload)
 
     async def request_countdown(self) -> None:
-        await self.capture_measurement()
-        if self.state.countdown == 1:
-            await self.capture_notification(NOTIFIED_COUNTDOWN)
+        self._notified &= ~NOTIFIED_COUNTDOWN
+        await self.write_command(bytes((REQ_COUNTDOWN,)))
+        await self.wait_notifications(NOTIFIED_COUNTDOWN)
 
     async def capture_notification(self, mask: int) -> int:
         self._notified &= ~mask
@@ -633,6 +633,7 @@ class CommandExecutor:
     def __init__(self, sem: SEM) -> None:
         self.sem = sem
         self.initialized_notifications = False
+        self.initialized_measurement_notifications = False
 
     async def init(self) -> None:
         if not self.sem.is_connected:
@@ -645,6 +646,12 @@ class CommandExecutor:
             await self.sem.subscribe(HANDLE_SUBSCRIBE_CMD)
             self.initialized_notifications = True
 
+    async def init_measurement_notifications(self) -> None:
+        await self.init()
+        if not self.initialized_measurement_notifications:
+            await self.sem.subscribe(HANDLE_SUBSCRIBE_MEASURES)
+            self.initialized_measurement_notifications = True
+
     async def execute(self, command: list[str]) -> None:
         name = command[0]
         args = command[1:]
@@ -655,20 +662,17 @@ class CommandExecutor:
             await self.init()
             await self.sem.switch(name == "on")
         elif name == "toggle":
-            await self.init_command_notifications()
-            await self.sem.subscribe(HANDLE_SUBSCRIBE_MEASURES)
+            await self.init_measurement_notifications()
             measurement = await self.sem.capture_measurement()
             if measurement:
                 await self.sem.switch(measurement["power"] == 0)
         elif name == "status":
-            await self.init_command_notifications()
-            await self.sem.subscribe(HANDLE_SUBSCRIBE_MEASURES)
+            await self.init_measurement_notifications()
             measurement = await self.sem.capture_measurement()
             if measurement:
                 print_measurement(measurement)
         elif name == "measure":
-            await self.init_command_notifications()
-            await self.sem.subscribe(HANDLE_SUBSCRIBE_MEASURES)
+            await self.init_measurement_notifications()
             duration = int(args[0]) if args else -1
             end = time.time() + duration if duration >= 0 else None
             print("Timestamp\tPower\tCountdown\tVolt (V)\tAmpere (A)\t"
@@ -757,14 +761,40 @@ class CommandExecutor:
                     print_scheduler(self.sem.state, index)
                 elif len(args) == 2:
                     await self.sem.request_scheduler(index)
+                    action = args[1].lower()
+                    if action not in ("set", "unset", "reset"):
+                        raise SEMException(
+                            "Usage: --scheduler <n> <set|unset|reset>")
+                    if action == "reset":
+                        await self.sem.set_scheduler(
+                            index, False, "00:00", False, "00:00",
+                            False, "_______")
+                    else:
+                        scheduler = self.sem.state.scheduler[index]
+                        if not scheduler:
+                            raise SEMException(
+                                f"Scheduler {index + 1} is not initialized")
+                        await self.sem.set_scheduler(
+                            index, action == "set",
+                            scheduler["start_time"],
+                            scheduler["start_action"],
+                            scheduler["stop_time"],
+                            scheduler["stop_action"],
+                            scheduler["weekdays"])
                 elif len(args) >= 5:
                     active = True
                     weekdays = args[5] if len(args) >= 6 else "_______"
+                    if weekdays.lower() == "sameday":
+                        weekdays = sameday_weekdays()
+                    now = datetime.now()
+                    now_clock = f"{now.hour:02d}:{now.minute:02d}"
+                    start = calculate_relative_time(args[2], now_clock)
+                    stop = calculate_relative_time(args[4], start)
                     await self.sem.set_scheduler(
                         index, active,
-                        calculate_relative_time(args[2]),
+                        start,
                         args[1].lower() == "on",
-                        calculate_relative_time(args[4], args[2]),
+                        stop,
                         args[3].lower() == "on",
                         weekdays)
         elif name == "data":
@@ -783,6 +813,9 @@ class CommandExecutor:
             print(json.dumps(json_sem(self.sem), indent=2))
         elif name == "dump":
             await self.init_command_notifications()
+            if not self.initialized_measurement_notifications:
+                await self.sem.subscribe(HANDLE_SUBSCRIBE_MEASURES)
+                self.initialized_measurement_notifications = True
             await self.sem.request_device()
             await self.sem.request_uptime()
             await self.sem.request_consumption()
@@ -790,7 +823,6 @@ class CommandExecutor:
             await self.sem.request_standby()
             for i in range(6):
                 await self.sem.request_scheduler(i)
-            await self.sem.subscribe(HANDLE_SUBSCRIBE_MEASURES)
             await self.sem.capture_measurement()
             print_sem(self.sem)
         elif name == "sleep":
@@ -818,6 +850,14 @@ def calculate_relative_time(value: str, base: str = "00:00") -> str:
         minutes = base_minutes + int(value[1:])
         return f"{(minutes // 60) % 24:02d}:{minutes % 60:02d}"
     return value
+
+
+def sameday_weekdays(now: Optional[datetime] = None) -> str:
+    current = now or datetime.now()
+    index = (current.weekday() + 1) % 7
+    weekdays = list("_______")
+    weekdays[index] = WEEKDAYS[index]
+    return "".join(weekdays)
 
 
 async def execute_data(sem: SEM, args: list[str]) -> None:
@@ -858,18 +898,28 @@ async def execute_data(sem: SEM, args: list[str]) -> None:
     if start < now.timestamp() - (89 * 86400 if scope == REQ_DATA_HOUR else 48 * 3600):
         raise SEMException("Begin is out of supported range")
 
+    units = int((end - start) / unit_seconds)
+    chunks = units // 8
+    remains = units % 8
     shift = max(0, int((now.timestamp() - end) / unit_seconds))
-    while shift >= 0:
-        count = min(8, max(1, int((end - start) / unit_seconds)))
+
+    for chunk in range(chunks + 1):
+        count = remains if chunk == chunks else 8
+        if count <= 0:
+            break
+        data_before = len(
+            sem.state.data_hours if scope == REQ_DATA_HOUR
+            else sem.state.data_minutes)
+        current_shift = chunk * 8 + shift
         sem._notified &= ~NOTIFIED_DATA
         await sem.write_command(bytes((
-            scope, shift & 0xff, (shift >> 8) & 0xff, count)))
+            scope, current_shift & 0xff,
+            (current_shift >> 8) & 0xff, count)))
         await sem.wait_notifications(NOTIFIED_DATA)
-        shift -= count
-        if count == 0:
-            break
-        start += count * unit_seconds
-        if start >= end:
+        data_after = len(
+            sem.state.data_hours if scope == REQ_DATA_HOUR
+            else sem.state.data_minutes)
+        if data_after == data_before:
             break
 
     data = sem.state.data_hours if scope == REQ_DATA_HOUR else sem.state.data_minutes
@@ -915,7 +965,7 @@ def print_scheduler(state: SEMState, index: int) -> None:
 def print_countdown(state: SEMState) -> None:
     countdown = state.countdown_state
     if countdown:
-        print("\tCountdown:", "on")
+        print("\tCountdown:", "on" if countdown["active"] else "off")
         print("\t  Action:\t", "on" if countdown["action"] else "off")
         print("\t  Remaining:\t", countdown["remaining"])
 

@@ -29,6 +29,107 @@ class VCSEMTest(unittest.TestCase):
         self.assertEqual(parse_clock("23:59"), 1439)
         self.assertEqual(parse_clock("+15"), 15)
 
+    def test_relative_scheduler_times_use_current_and_start(self) -> None:
+        calculate_relative_time = vc_sem.calculate_relative_time
+        start = calculate_relative_time("+2", "08:00")
+        stop = calculate_relative_time("+3", start)
+        self.assertEqual(start, "08:02")
+        self.assertEqual(stop, "08:05")
+
+    def test_sameday_weekdays(self) -> None:
+        monday = vc_sem.datetime(2026, 11, 30)
+        self.assertEqual(vc_sem.sameday_weekdays(monday), "_M_____")
+
+    def test_countdown_request_uses_command_notification(self) -> None:
+        sem = object.__new__(SEM)
+        sem._notified = 0
+        sem.writes = []
+
+        async def write_command(payload):
+            sem.writes.append(payload)
+
+        async def wait_notifications(mask):
+            sem._notified |= mask
+            return sem._notified
+
+        sem.write_command = write_command
+        sem.wait_notifications = wait_notifications
+        asyncio.run(sem.request_countdown())
+        self.assertEqual(sem.writes, [bytes((vc_sem.REQ_COUNTDOWN,))])
+
+    def test_toggle_and_status_share_measurement_subscription(self) -> None:
+        class FakeSEM:
+            pass
+
+        sem = FakeSEM()
+        sem.is_connected = True
+        sem.subscriptions = []
+        sem.current_measurement = {
+            "power": 1,
+            "countdown": 0,
+            "voltage": 230.0,
+            "ampere": 0.0,
+            "watts": 0.0,
+            "frequency": 50.0,
+            "factor": 1.0,
+        }
+
+        async def sync():
+            return None
+
+        async def subscribe(handle):
+            sem.subscriptions.append(handle)
+
+        async def capture_measurement():
+            return sem.current_measurement
+
+        async def switch(active):
+            sem.current_measurement["power"] = 1 if active else 0
+
+        sem.sync = sync
+        sem.subscribe = subscribe
+        sem.capture_measurement = capture_measurement
+        sem.switch = switch
+
+        executor = vc_sem.CommandExecutor(sem)
+        asyncio.run(executor.execute(["toggle"]))
+        asyncio.run(executor.execute(["status"]))
+        self.assertEqual(
+            sem.subscriptions.count(vc_sem.HANDLE_SUBSCRIBE_MEASURES),
+            1,
+        )
+
+    def test_hourly_data_requests_all_chunks(self) -> None:
+        sem = SEMState("D0:39:72:BB:AE:EC")
+        fake = object.__new__(SEM)
+        fake.state = sem
+        fake.writes = []
+
+        async def write_command(payload):
+            fake.writes.append(payload)
+            count = payload[3]
+            shift = payload[1] | payload[2] << 8
+            now_bucket = int(vc_sem.datetime.now().timestamp()) // 3600
+            for i in range(count):
+                sem.data_hours[now_bucket - shift - count + i] = i
+
+        async def wait_notifications(mask):
+            fake._notified = mask
+            return fake._notified
+
+        fake.write_command = write_command
+        fake.wait_notifications = wait_notifications
+        fake._notified = 0
+        asyncio.run(vc_sem.execute_data(fake, ["hour"]))
+        counts = [payload[3] for payload in fake.writes]
+        shifts = [
+            payload[1] | payload[2] << 8
+            for payload in fake.writes
+        ]
+        self.assertGreaterEqual(len(fake.writes), 3)
+        self.assertEqual(counts[:3], [8, 8, 8])
+        self.assertEqual(shifts[:3], [0, 8, 16])
+
     def test_command_notifications_are_not_ignored(self) -> None:
         state = SEMState("D0:39:72:BB:AE:EC")
         sem = object.__new__(SEM)

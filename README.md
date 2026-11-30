@@ -122,6 +122,18 @@ $ python vc-sem.py D0:39:72:BB:AE:EC --status
 $ python vc-sem.py Lamp --measure
 ```
 
+### Changelog
+
+#### 2026-11-30
+
+* Fixed scheduler `set`, `unset`, and `reset` actions.
+* Fixed relative `+mm` scheduler start and stop times.
+* Added support for `sameday` in scheduler weekday masks.
+* Fixed countdown queries to subscribe for countdown notifications.
+* Fixed hourly and minute data queries to retrieve all requested chunks.
+* Prevented duplicate measurement subscriptions when combining `--toggle`
+  and `--status`.
+
 ## Command reference
 
 The command-line syntax is shared by both implementations. For the Expect
