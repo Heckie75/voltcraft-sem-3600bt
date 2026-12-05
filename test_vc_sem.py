@@ -36,6 +36,32 @@ class VCSEMTest(unittest.TestCase):
         self.assertEqual(start, "08:02")
         self.assertEqual(stop, "08:05")
 
+    def test_relative_scheduler_times_wrap_at_midnight(self) -> None:
+        calculate_relative_time = vc_sem.calculate_relative_time
+        start = calculate_relative_time("+30", "23:45")
+        stop = calculate_relative_time("+30", start)
+        self.assertEqual(start, "00:15")
+        self.assertEqual(stop, "00:45")
+
+    def test_absolute_scheduler_times_remain_clock_times(self) -> None:
+        calculate_relative_time = vc_sem.calculate_relative_time
+        self.assertEqual(calculate_relative_time("23:59", "08:00"), "23:59")
+        self.assertEqual(calculate_relative_time("00:01", "23:59"), "00:01")
+
+    def test_countdown_relative_and_absolute_runtime(self) -> None:
+        calculate_countdown_runtime = vc_sem.calculate_countdown_runtime
+        self.assertEqual(calculate_countdown_runtime("+1"), "00:01")
+        self.assertEqual(
+            calculate_countdown_runtime(
+                "23:59", vc_sem.datetime(2026, 12, 5, 23, 0)),
+            "00:59",
+        )
+        self.assertEqual(
+            calculate_countdown_runtime(
+                "01:00", vc_sem.datetime(2026, 12, 5, 23, 30)),
+            "01:30",
+        )
+
     def test_sameday_weekdays(self) -> None:
         monday = vc_sem.datetime(2026, 11, 30)
         self.assertEqual(vc_sem.sameday_weekdays(monday), "_M_____")
@@ -43,19 +69,15 @@ class VCSEMTest(unittest.TestCase):
     def test_countdown_request_uses_command_notification(self) -> None:
         sem = object.__new__(SEM)
         sem._notified = 0
-        sem.writes = []
-
-        async def write_command(payload):
-            sem.writes.append(payload)
 
         async def wait_notifications(mask):
             sem._notified |= mask
             return sem._notified
 
-        sem.write_command = write_command
         sem.wait_notifications = wait_notifications
         asyncio.run(sem.request_countdown())
-        self.assertEqual(sem.writes, [bytes((vc_sem.REQ_COUNTDOWN,))])
+        self.assertEqual(sem._notified & vc_sem.NOTIFIED_COUNTDOWN,
+                         vc_sem.NOTIFIED_COUNTDOWN)
 
     def test_toggle_and_status_share_measurement_subscription(self) -> None:
         class FakeSEM:
@@ -97,6 +119,58 @@ class VCSEMTest(unittest.TestCase):
         self.assertEqual(
             sem.subscriptions.count(vc_sem.HANDLE_SUBSCRIBE_MEASURES),
             1,
+        )
+
+    def test_executor_syncs_connection_only_once(self) -> None:
+        class FakeSEM:
+            is_connected = True
+
+        sem = FakeSEM()
+        sem.sync_count = 0
+
+        async def sync():
+            sem.sync_count += 1
+
+        sem.sync = sync
+        executor = vc_sem.CommandExecutor(sem)
+
+        asyncio.run(executor.init())
+        asyncio.run(executor.init())
+
+        self.assertEqual(sem.sync_count, 1)
+
+    def test_countdown_set_and_reset_payloads(self) -> None:
+        sem = object.__new__(SEM)
+        sem.writes = []
+
+        async def write_command(payload):
+            sem.writes.append(payload)
+
+        sem.write_command = write_command
+        asyncio.run(sem.set_countdown(False, "00:01"))
+        asyncio.run(sem.set_countdown(False, "00:00"))
+
+        self.assertEqual(
+            sem.writes,
+            [bytes((vc_sem.REQ_COUNTDOWN, 0, 1)),
+             bytes((vc_sem.REQ_COUNTDOWN, 0, 0))],
+        )
+
+    def test_scheduler_lowercase_weekdays(self) -> None:
+        sem = object.__new__(SEM)
+        sem.writes = []
+
+        async def write_command(payload):
+            sem.writes.append(payload)
+
+        sem.write_command = write_command
+        asyncio.run(sem.set_scheduler(
+            0, True, "14:58", False, "14:59", True, "smtwtfs"))
+
+        self.assertEqual(
+            sem.writes,
+            [bytes((vc_sem.REQ_SET_SCHEDULER, 0, 0, 0xFF,
+                    14, 58, 0x8E, 59))],
         )
 
     def test_hourly_data_requests_all_chunks(self) -> None:

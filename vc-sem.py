@@ -186,7 +186,7 @@ class SEM(BleakClient):
         vendor_service = next(
             (
                 service for service in services
-                if service.uuid.lower().startswith("0000fee0")
+                if service.uuid.lower().startswith(("0000fee0", "0000ffc0"))
             ),
             None,
         )
@@ -459,6 +459,7 @@ class SEM(BleakClient):
                             start_action: bool, stop: str,
                             stop_action: bool, weekdays: str) -> None:
         week = 0
+        weekdays = weekdays.upper()
         for i, day in enumerate(WEEKDAYS):
             if i < len(weekdays) and weekdays[i] == day:
                 week |= 1 << i
@@ -485,7 +486,6 @@ class SEM(BleakClient):
 
     async def request_countdown(self) -> None:
         self._notified &= ~NOTIFIED_COUNTDOWN
-        await self.write_command(bytes((REQ_COUNTDOWN,)))
         await self.wait_notifications(NOTIFIED_COUNTDOWN)
 
     async def capture_notification(self, mask: int) -> int:
@@ -632,13 +632,16 @@ def print_help(command: Optional[str] = None) -> None:
 class CommandExecutor:
     def __init__(self, sem: SEM) -> None:
         self.sem = sem
+        self.initialized = False
         self.initialized_notifications = False
         self.initialized_measurement_notifications = False
 
     async def init(self) -> None:
         if not self.sem.is_connected:
             await self.sem.connect()
-        await self.sem.sync()
+        if not self.initialized:
+            await self.sem.sync()
+            self.initialized = True
 
     async def init_command_notifications(self) -> None:
         await self.init()
@@ -727,22 +730,23 @@ class CommandExecutor:
         elif name == "countdown":
             await self.init_command_notifications()
             if not args:
-                await self.sem.request_countdown()
+                await self.init_measurement_notifications()
+                measurement = await self.sem.capture_measurement()
+                if measurement and measurement["countdown"]:
+                    await self.sem.request_countdown()
+                else:
+                    self.sem.state.countdown_state = {
+                        "active": False,
+                        "action": 0,
+                        "remaining": "00:00:00",
+                    }
                 print_countdown(self.sem.state)
             elif args == ["reset"]:
                 await self.init()
                 await self.sem.set_countdown(False, "00:00")
             elif len(args) == 2:
                 await self.init()
-                runtime = args[1]
-                if runtime.startswith("+"):
-                    runtime_minutes = int(runtime[1:])
-                    runtime = f"{runtime_minutes // 60:02d}:{runtime_minutes % 60:02d}"
-                else:
-                    now = datetime.now()
-                    target = parse_clock(runtime)
-                    runtime_minutes = (1440 + target - now.hour * 60 - now.minute) % 1440
-                    runtime = f"{runtime_minutes // 60:02d}:{runtime_minutes % 60:02d}"
+                runtime = calculate_countdown_runtime(args[1])
                 await self.sem.set_countdown(args[0].lower() == "on", runtime)
         elif name == "scheduler":
             await self.init_command_notifications()
@@ -850,6 +854,17 @@ def calculate_relative_time(value: str, base: str = "00:00") -> str:
         minutes = base_minutes + int(value[1:])
         return f"{(minutes // 60) % 24:02d}:{minutes % 60:02d}"
     return value
+
+
+def calculate_countdown_runtime(value: str, now: Optional[datetime] = None) -> str:
+    if value.startswith("+"):
+        runtime_minutes = int(value[1:])
+    else:
+        current = now or datetime.now()
+        target = parse_clock(value)
+        current_minutes = current.hour * 60 + current.minute
+        runtime_minutes = (1440 + target - current_minutes) % 1440
+    return f"{runtime_minutes // 60:02d}:{runtime_minutes % 60:02d}"
 
 
 def sameday_weekdays(now: Optional[datetime] = None) -> str:
