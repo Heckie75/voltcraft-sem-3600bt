@@ -90,22 +90,17 @@ $ ./vc-sem.exp Lam --sync
 ## Python implementation
 
 The native `vc-sem.py` implementation uses [Bleak](https://github.com/hbldh/bleak)
-for Bluetooth communication and does not require or invoke `gatttool`.
+on Windows and a raw ATT-over-L2CAP transport on Linux by default. It does not
+require or invoke `gatttool`.
 
 ### Platform status
 
 The Python implementation is known to work under Windows.
 
-It currently has problems under Linux and Raspberry Pi OS with the BlueZ
-Bluetooth stack. Investigations showed that the BLE link itself is established
-and an MTU exchange succeeds, but BlueZ loses the connection during GATT
-service discovery before the meter's vendor characteristics can be resolved.
-The meter then terminates the connection with
-`Remote User Terminated Connection`. This happened with Bleak 0.22.3, 2.1.1,
-and 3.0.2, and with both cached and fresh GATT discovery. Direct BlueZ
-`Device1.Connect` requests showed the same unresolved `ServicesResolved` state.
-This is a BlueZ/meter interoperability problem, not an application fallback
-to `gatttool`; `vc-sem.py` does not invoke `gatttool`.
+Linux and Raspberry Pi OS use the raw ATT/L2CAP transport by default because
+some BlueZ/meter combinations lose the connection during Bleak GATT service
+discovery. Use `--bleak` (or `--gatt`) to force the Bleak implementation on
+Linux. Windows uses Bleak by default.
 
 ### Installation
 
@@ -123,6 +118,14 @@ $ python vc-sem.py Lamp --measure
 ```
 
 ### Changelog
+
+#### 2026-12-05
+
+* Added a raw ATT-over-L2CAP transport as the Linux default.
+* Added `--bleak`/`--gatt` and `--l2cap` transport selection.
+* Kept Bleak as the automatic Windows default.
+* Fixed the `--data hour all` supported-range check.
+* Added L2CAP and transport-selection unit tests.
 
 #### 2026-11-30
 

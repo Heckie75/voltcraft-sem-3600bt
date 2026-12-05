@@ -1,5 +1,6 @@
 import importlib.util
 import asyncio
+import os
 import unittest
 
 
@@ -204,6 +205,25 @@ class VCSEMTest(unittest.TestCase):
         self.assertEqual(counts[:3], [8, 8, 8])
         self.assertEqual(shifts[:3], [0, 8, 16])
 
+    def test_hourly_all_range_is_supported(self) -> None:
+        sem = SEMState("D0:39:72:BB:AE:EC")
+        fake = object.__new__(SEM)
+        fake.state = sem
+        fake.writes = []
+        fake._notified = 0
+
+        async def write_command(payload):
+            fake.writes.append(payload)
+
+        async def wait_notifications(mask):
+            fake._notified = mask
+            return fake._notified
+
+        fake.write_command = write_command
+        fake.wait_notifications = wait_notifications
+        asyncio.run(vc_sem.execute_data(fake, ["hour", "all"]))
+        self.assertTrue(fake.writes)
+
     def test_command_notifications_are_not_ignored(self) -> None:
         state = SEMState("D0:39:72:BB:AE:EC")
         sem = object.__new__(SEM)
@@ -265,6 +285,30 @@ class VCSEMTest(unittest.TestCase):
         self.assertEqual(state.measurement["watts"], 28.88)
         self.assertEqual(state.measurement["factor"], 0.578)
         self.assertEqual(state.measurement["frequency"], 50.01)
+
+    def test_l2cap_notification_parser(self) -> None:
+        state = SEMState("D0:39:72:BB:AE:EC")
+        sem = object.__new__(vc_sem.SEML2CAP)
+        sem.state = state
+        sem._notified = 0
+        sem._notification_event = asyncio.Event()
+        sem._notify_handle(
+            vc_sem.HANDLE_CMD,
+            bytes((vc_sem.REQ_UPTIME, 131, 2, 0)),
+        )
+        self.assertEqual(state.uptime, 643)
+        self.assertEqual(
+            sem._notified & vc_sem.NOTIFIED_UPTIME,
+            vc_sem.NOTIFIED_UPTIME,
+        )
+
+    def test_l2cap_sockaddr_reverses_bluetooth_address(self) -> None:
+        address = vc_sem.SEML2CAP.sockaddr("D0:39:72:BB:AE:EC")
+        self.assertEqual(address[4:10], bytes.fromhex("ECAEBB7239D0"))
+
+    def test_linux_defaults_to_l2cap_backend(self) -> None:
+        if os.name == "posix":
+            self.assertEqual(vc_sem.default_transport_backend(), "l2cap")
 
     def test_keyboard_interrupt_exit_status(self) -> None:
         original_run = asyncio.run

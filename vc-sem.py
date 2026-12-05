@@ -1,15 +1,31 @@
 #!/usr/bin/env python3
 
 import asyncio
+import ctypes
+import errno
 import json
 import os
 import re
+import socket
+import struct
 import sys
 import time
 from datetime import datetime
 from typing import Optional
 
-from bleak import BleakClient, BleakError, BleakScanner
+try:
+    from bleak import BleakClient, BleakError, BleakScanner
+except ImportError:
+    class BleakError(Exception):
+        pass
+
+    class BleakClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        is_connected = False
+
+    BleakScanner = None
 
 
 class SEMException(Exception):
@@ -43,6 +59,7 @@ class Logger:
 
 LOGGER = Logger(Logger.LEVELS["WARN"])
 
+HANDLE_MEASURES = 18
 HANDLE_SUBSCRIBE_MEASURES = 19
 HANDLE_CMD = 24
 HANDLE_SUBSCRIBE_CMD = 25
@@ -554,6 +571,288 @@ class SEM(BleakClient):
                 "utf-8", errors="replace")
 
 
+class SEML2CAP(SEM):
+    """Raw ATT transport using a fixed-channel L2CAP socket."""
+
+    AF_BLUETOOTH = getattr(socket, "AF_BLUETOOTH", 31)
+    BTPROTO_L2CAP = getattr(socket, "BTPROTO_L2CAP", 0)
+    ATT_CID = 4
+    BDADDR_LE_PUBLIC = 1
+    CONNECT_TIMEOUT = 15
+    ATT_ERROR = 0x01
+    ATT_READ_REQ = 0x0A
+    ATT_READ_RSP = 0x0B
+    ATT_WRITE_REQ = 0x12
+    ATT_WRITE_RSP = 0x13
+    ATT_NOTIFY = 0x1B
+    ATT_INDICATE = 0x1D
+    ATT_CONFIRM = 0x1E
+    PERMANENT = (
+        errno.EAFNOSUPPORT,
+        errno.EPROTONOSUPPORT,
+        getattr(errno, "ESOCKTNOSUPPORT", errno.EINVAL),
+        errno.EACCES,
+        errno.EPERM,
+        getattr(errno, "ENODEV", errno.EINVAL),
+        errno.EINVAL,
+    )
+
+    DEVICE_HANDLES = {
+        "name": 3,
+        "serial": 32,
+        "firmware": 34,
+        "hardware": 36,
+        "software": 38,
+        "vendor": 40,
+    }
+
+    def __init__(self, address: str, state: SEMState) -> None:
+        self.state = state
+        self._sock = None
+        self._pending = None
+        self._lock = None
+        self._notified = 0
+        self._notification_event = asyncio.Event()
+
+    @property
+    def is_connected(self) -> bool:
+        return self._sock is not None
+
+    @classmethod
+    def sockaddr(cls, mac: str) -> bytes:
+        """Build sockaddr_l2 for BlueZ: little-endian LE Bluetooth address."""
+        bdaddr = bytes.fromhex(mac.replace(":", ""))[::-1]
+        return struct.pack(
+            "=HH6sHBx",
+            cls.AF_BLUETOOTH,
+            0,
+            bdaddr,
+            cls.ATT_CID,
+            cls.BDADDR_LE_PUBLIC,
+        )
+
+    def _open(self) -> socket.socket:
+        sock = None
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            sock = socket.socket(
+                self.AF_BLUETOOTH,
+                socket.SOCK_SEQPACKET,
+                self.BTPROTO_L2CAP,
+            )
+            sock.setsockopt(
+                socket.SOL_SOCKET,
+                socket.SO_SNDTIMEO,
+                struct.pack("ll", self.CONNECT_TIMEOUT, 0),
+            )
+            for call, mac in (
+                (libc.bind, "00:00:00:00:00:00"),
+                (libc.connect, self.state.mac),
+            ):
+                address = self.sockaddr(mac)
+                if call(sock.fileno(), address, len(address)) != 0:
+                    code = ctypes.get_errno()
+                    raise OSError(code, os.strerror(code))
+        except OSError as exc:
+            if sock is not None:
+                sock.close()
+            if exc.errno in self.PERMANENT:
+                raise SEMException(
+                    f"L2CAP socket not usable: {exc.strerror} "
+                    f"(errno {exc.errno}). Try --bleak."
+                ) from None
+            raise exc
+        sock.setblocking(False)
+        return sock
+
+    async def connect(self, **kwargs) -> bool:
+        if self.is_connected:
+            return True
+        LOGGER.info(f"Try to connect to {self.state.mac}")
+        last_error = None
+        for attempt in range(1, 4):
+            try:
+                loop = asyncio.get_running_loop()
+                self._lock = asyncio.Lock()
+                self._pending = None
+                self._sock = await loop.run_in_executor(None, self._open)
+                loop.add_reader(self._sock.fileno(), self._readable)
+                LOGGER.info(f"Successfully connected to {self.state.mac}")
+                return True
+            except (SEMException, OSError) as exc:
+                last_error = exc
+                LOGGER.warning(
+                    f"Connection attempt {attempt}/3 failed: {exc}")
+                await asyncio.sleep(1.0)
+        if isinstance(last_error, SEMException):
+            raise last_error
+        raise SEMException(
+            f"Could not open L2CAP connection to {self.state.mac}: "
+            f"{last_error}"
+        )
+
+    async def disconnect(self) -> None:
+        LOGGER.info(f"Disconnect from {self.state.mac}")
+        self._close(None)
+
+    def _close(self, error) -> None:
+        sock, self._sock = self._sock, None
+        if sock is not None:
+            try:
+                asyncio.get_running_loop().remove_reader(sock.fileno())
+            except RuntimeError:
+                pass
+            sock.close()
+        if self._pending is not None and not self._pending.done():
+            self._pending.set_exception(
+                SEMException(error or "connection lost"))
+
+    def _readable(self) -> None:
+        try:
+            pdu = self._sock.recv(512)
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            self._close(exc.strerror or str(exc))
+            return
+        if not pdu:
+            self._close("disconnected by device")
+            return
+
+        LOGGER.debug(f"<<< ATT {pdu.hex()}")
+        operation = pdu[0]
+        if operation in (self.ATT_NOTIFY, self.ATT_INDICATE):
+            if operation == self.ATT_INDICATE:
+                self._sock.send(bytes((self.ATT_CONFIRM,)))
+            handle = int.from_bytes(pdu[1:3], "little")
+            payload = bytes(pdu[3:])
+            LOGGER.debug(
+                f"<<< Notification handle=0x{handle:03x} "
+                f"value={' '.join(f'{b:02x}' for b in payload)}")
+            self._notify_handle(handle, payload)
+        elif self._pending is not None and not self._pending.done():
+            self._pending.set_result(pdu)
+        else:
+            LOGGER.warning(f"Unexpected ATT PDU {pdu.hex()}")
+
+    async def _request(self, pdu: bytes, expected: int, what: str) -> bytes:
+        if not self.is_connected:
+            raise SEMException("not connected")
+        async with self._lock:
+            loop = asyncio.get_running_loop()
+            self._pending = loop.create_future()
+            try:
+                LOGGER.debug(f">>> ATT {pdu.hex()}")
+                self._sock.send(pdu)
+                response = await asyncio.wait_for(self._pending, 5.0)
+            except asyncio.TimeoutError:
+                raise SEMException(f"{what}: no response") from None
+            finally:
+                self._pending = None
+        if response[0] == self.ATT_ERROR:
+            code = response[4] if len(response) > 4 else -1
+            raise SEMException(f"{what}: ATT error 0x{code:02x}")
+        if response[0] != expected:
+            raise SEMException(
+                f"{what}: unexpected response {response.hex()}")
+        return response
+
+    async def write_command(self, payload: bytes) -> None:
+        LOGGER.debug(f">>> handle=0x{HANDLE_CMD:03x} {payload.hex(' ')}")
+        await self._request(
+            bytes((self.ATT_WRITE_REQ,))
+            + HANDLE_CMD.to_bytes(2, "little")
+            + bytes(payload),
+            self.ATT_WRITE_RSP,
+            f"write handle {HANDLE_CMD}",
+        )
+        await asyncio.sleep(0.1)
+
+    async def subscribe(self, handle: int) -> None:
+        await self._request(
+            bytes((self.ATT_WRITE_REQ,))
+            + handle.to_bytes(2, "little")
+            + b"\x01\x00",
+            self.ATT_WRITE_RSP,
+            f"subscribe handle {handle}",
+        )
+
+    async def read_gatt_char(self, uuid: str) -> bytes:
+        handles = {
+            self.DEVICE_NAME: "name",
+            self.SERIAL: "serial",
+            self.FIRMWARE: "firmware",
+            self.HARDWARE: "hardware",
+            self.SOFTWARE: "software",
+            self.VENDOR: "vendor",
+        }
+        name = handles.get(uuid)
+        handle = self.DEVICE_HANDLES.get(name or "")
+        if handle is None:
+            raise SEMException(f"L2CAP device characteristic not mapped: {uuid}")
+        response = await self._request(
+            bytes((self.ATT_READ_REQ,))
+            + handle.to_bytes(2, "little"),
+            self.ATT_READ_RSP,
+            f"read handle {handle}",
+        )
+        return response[1:]
+
+    async def request_device(self) -> None:
+        for name, handle in self.DEVICE_HANDLES.items():
+            response = await self._request(
+                bytes((self.ATT_READ_REQ,))
+                + handle.to_bytes(2, "little"),
+                self.ATT_READ_RSP,
+                f"read handle {handle}",
+            )
+            self.state.device[name] = bytes(response[1:].split(b"\0", 1)[0]).decode(
+                "utf-8", errors="replace")
+
+    def _notify_handle(self, handle: int, payload: bytes) -> None:
+        if handle == HANDLE_MEASURES and len(payload) == 16:
+            self._parse_measurement(payload)
+            self._notified |= NOTIFIED_MEASUREMENT
+        elif handle == HANDLE_CMD and payload:
+            command = payload[0]
+            if command == REQ_SCHEDULER and len(payload) == 8:
+                self._parse_scheduler(payload)
+                self._notified |= NOTIFIED_SCHEDULER
+            elif command == REQ_COUNTDOWN and len(payload) == 4:
+                self._parse_countdown(payload)
+                self._notified |= NOTIFIED_COUNTDOWN
+            elif command == REQ_OVERLOAD and len(payload) == 4:
+                self._parse_overload(payload)
+                self._notified |= NOTIFIED_OVERLOAD
+            elif command == REQ_STANDBY and len(payload) == 4:
+                self._parse_standby(payload)
+                self._notified |= NOTIFIED_STANDBY
+            elif command == REQ_UPTIME and len(payload) == 4:
+                self.state.uptime = payload[1] | payload[2] << 8 | payload[3] << 16
+                self._notified |= NOTIFIED_UPTIME
+            elif command == REQ_CONSUMTION and len(payload) == 17:
+                self.state.consumption = int.from_bytes(payload[13:17], "little")
+                self._notified |= NOTIFIED_CONSUMTION
+            elif command in (REQ_DATA_HOUR, REQ_DATA_MINUTE):
+                self._parse_data(payload)
+                self._notified |= NOTIFIED_DATA
+        self._notification_event.set()
+
+    async def wait_notifications(self, mask: int, timeout: float = 3.0) -> int:
+        end = asyncio.get_running_loop().time() + timeout
+        while self._notified & mask != mask:
+            self._notification_event.clear()
+            remaining = end - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(
+                    self._notification_event.wait(), remaining)
+            except asyncio.TimeoutError:
+                break
+        return self._notified
+
+
 def parse_clock(value: str) -> int:
     if re.fullmatch(r"\+[0-9]+", value):
         return int(value[1:])
@@ -607,6 +906,8 @@ HELP = {
     "sleep": "--sleep <n>                        - pause for n seconds",
     "verbose": "--verbose                          - enable verbose logging",
     "debug": "--debug                            - enable debug logging",
+    "bleak": "--bleak                            - force the Bleak/BlueZ backend",
+    "l2cap": "--l2cap                            - force the raw L2CAP backend",
     "help": "--help [command]                   - print help",
 }
 
@@ -625,7 +926,7 @@ def print_help(command: Optional[str] = None) -> None:
     for name in ("scheduler", "countdown", "overload", "standby", "uptime",
                  "consumption", "total", "measure", "data", "reset",
                  "device", "sync", "print", "json", "dump", "sleep",
-                 "verbose", "debug", "help"):
+                 "verbose", "debug", "bleak", "l2cap", "help"):
         print(HELP[name], file=sys.stderr)
 
 
@@ -910,7 +1211,9 @@ async def execute_data(sem: SEM, args: list[str]) -> None:
             raise SEMException("Invalid minute data range")
         unit_seconds = 60
 
-    if start < now.timestamp() - (89 * 86400 if scope == REQ_DATA_HOUR else 48 * 3600):
+    supported_start = last_complete - (
+        89 * 86400 if scope == REQ_DATA_HOUR else 48 * 3600)
+    if start < supported_start:
         raise SEMException("Begin is out of supported range")
 
     units = int((end - start) / unit_seconds)
@@ -1071,6 +1374,9 @@ def print_sem(sem: SEM) -> None:
 
 
 async def find_device(address: str, timeout: float = 5.0):
+    if BleakScanner is None:
+        raise SEMException(
+            "The Bleak backend is unavailable. Install Bleak and try again.")
     LOGGER.info(f"Scanning for {address}")
     found = None
 
@@ -1091,7 +1397,25 @@ async def find_device(address: str, timeout: float = 5.0):
     return device
 
 
+def default_transport_backend() -> str:
+    return "bleak" if os.name == "nt" else "l2cap"
+
+
 async def async_main(argv: list[str]) -> int:
+    argv = list(argv)
+    backend = default_transport_backend()
+    transport_options = ("--bleak", "--gatt", "--l2cap")
+    forced_backend = None
+    for option in transport_options:
+        while option in argv:
+            argv.remove(option)
+            if option in ("--bleak", "--gatt"):
+                forced_backend = "bleak"
+            else:
+                forced_backend = "l2cap"
+    if forced_backend is not None:
+        backend = forced_backend
+
     if not argv:
         print_help()
         return 1
@@ -1105,8 +1429,15 @@ async def async_main(argv: list[str]) -> int:
     mac, alias = resolve_mac(identifier)
     state = SEMState(mac, alias)
 
-    ble_device = await find_device(mac)
-    sem = SEM(ble_device, state)
+    if backend == "l2cap":
+        if os.name == "nt":
+            raise SEMException(
+                "The raw L2CAP backend is not available on Windows. "
+                "Use the default Bleak backend.")
+        sem = SEML2CAP(mac, state)
+    else:
+        ble_device = await find_device(mac)
+        sem = SEM(ble_device, state)
     executor = CommandExecutor(sem)
 
     try:
