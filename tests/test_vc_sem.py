@@ -1,13 +1,11 @@
-import importlib.util
 import asyncio
+import contextlib
+import io
 import os
 import unittest
 
 
-spec = importlib.util.spec_from_file_location("vc_sem", "vc-sem.py")
-vc_sem = importlib.util.module_from_spec(spec)
-assert spec.loader is not None
-spec.loader.exec_module(vc_sem)
+from voltcraft_sem_3600bt import cli as vc_sem
 
 calculate_secret = vc_sem.calculate_secret
 parse_clock = vc_sem.parse_clock
@@ -24,6 +22,109 @@ class VCSEMTest(unittest.TestCase):
         self.assertEqual(
             split_commands(["on", "off", "--status"]),
             [["on", "off"], ["status"]],
+        )
+        self.assertEqual(split_commands(["-m", "5"]), [["measure", "5"]])
+
+    def test_measurement_dashboard_averages_and_rendering(self) -> None:
+        state = SEMState("D0:39:72:BB:AE:EC", "Lamp")
+        dashboard = vc_sem.MeasurementDashboard(state, -1)
+        first = {
+            "power": 1,
+            "countdown": 0,
+            "voltage": 230.0,
+            "ampere": 0.1,
+            "watts": 23.0,
+            "frequency": 50.0,
+            "factor": 0.5,
+        }
+        second = {**first, "voltage": 232.0, "watts": 25.0}
+        dashboard.add(first)
+        dashboard.add(second)
+
+        self.assertEqual(dashboard.averages()["voltage"], 231.0)
+        self.assertEqual(dashboard.averages()["watts"], 24.0)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            dashboard.render()
+        rendered = output.getvalue()
+        self.assertIn("Device: Lamp", rendered)
+        self.assertIn("MAC:    D0:39:72:BB:AE:EC", rendered)
+        self.assertIn("Average:", rendered)
+        self.assertIn("Voltage (V)", rendered)
+        self.assertIn("min=230.0, max=232.0", rendered)
+        self.assertRegex(rendered, r"\d{2}:\d{2}:\d{2}")
+        self.assertIn("\033[36m", rendered)
+        self.assertIn("Power factor", rendered)
+
+    def test_dashboard_graph_rolls_to_visible_width(self) -> None:
+        state = SEMState("D0:39:72:BB:AE:EC")
+        dashboard = vc_sem.MeasurementDashboard(state, -1)
+        measurement = {
+            "power": 1,
+            "countdown": 0,
+            "voltage": 230.0,
+            "ampere": 0.1,
+            "watts": 23.0,
+            "frequency": 50.0,
+            "factor": 0.5,
+        }
+        for value in range(30):
+            dashboard.add({**measurement, "voltage": float(value)})
+        now = vc_sem.datetime.now()
+        dashboard.timestamps.clear()
+        dashboard.timestamps.extend(
+            now - vc_sem.timedelta(seconds=29 - value)
+            for value in range(30)
+        )
+
+        graph = dashboard._graph_lines("Voltage", "voltage", "V", "\033[36m", 10)
+        self.assertIn("min=20.0, max=29.0", graph[0])
+        self.assertEqual(graph[-2], "         +---------->")
+        self.assertRegex(graph[-1], r"\s\d{2}:\d{2}:\d{2}\s+\d{2}:\d{2}:\d{2}$")
+
+    def test_dashboard_scope_controls_and_averages(self) -> None:
+        state = SEMState("D0:39:72:BB:AE:EC")
+        dashboard = vc_sem.MeasurementDashboard(state, -1)
+        self.assertEqual(dashboard.scope, 1)
+        dashboard.adjust_scope(-1)
+        self.assertEqual(dashboard.scope, 1)
+        dashboard.adjust_scope(1)
+        self.assertEqual(dashboard.scope, 2)
+        dashboard.adjust_scope(100)
+        self.assertEqual(dashboard.scope, 24 * 60 * 60)
+        dashboard.adjust_scope(-100)
+        self.assertEqual(dashboard.scope, 1)
+
+        measurement = {
+            "power": 1,
+            "countdown": 0,
+            "voltage": 230.0,
+            "ampere": 0.1,
+            "watts": 23.0,
+            "frequency": 50.0,
+            "factor": 0.5,
+        }
+        dashboard.add(measurement)
+        dashboard.add({**measurement, "watts": 25.0})
+        self.assertEqual(dashboard.averages()["watts"], 24.0)
+
+    def test_dashboard_aggregates_measurements_per_scope(self) -> None:
+        state = SEMState("D0:39:72:BB:AE:EC")
+        dashboard = vc_sem.MeasurementDashboard(state, -1)
+        dashboard.adjust_scope(1)
+        current_bucket = int(vc_sem.time.time()) // dashboard.scope
+        bucket_start = vc_sem.datetime.fromtimestamp(
+            (current_bucket - 1) * dashboard.scope
+        )
+        samples = [
+            (bucket_start + vc_sem.timedelta(seconds=0.2), {"watts": 1.0}),
+            (bucket_start + vc_sem.timedelta(seconds=0.8), {"watts": 3.0}),
+            (bucket_start + vc_sem.timedelta(seconds=2.2), {"watts": 5.0}),
+            (bucket_start + vc_sem.timedelta(seconds=2.8), {"watts": 7.0}),
+        ]
+        self.assertEqual(
+            dashboard._bucket_values(samples, "watts", 2),
+            [2.0, 6.0],
         )
 
     def test_parse_clock(self) -> None:

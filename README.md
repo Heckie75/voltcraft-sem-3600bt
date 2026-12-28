@@ -89,7 +89,7 @@ $ ./vc-sem.exp Lam --sync
 
 ## Python implementation
 
-The native `vc-sem.py` implementation uses [Bleak](https://github.com/hbldh/bleak)
+The native Python implementation uses [Bleak](https://github.com/hbldh/bleak)
 on Windows and a raw ATT-over-L2CAP transport on Linux by default. It does not
 require or invoke `gatttool`.
 
@@ -104,20 +104,38 @@ Linux. Windows uses Bleak by default.
 
 ### Installation
 
-Install the Python dependency:
+Install the package and its dependencies:
 
 ```
-$ python3 -m pip install -r requirements.txt
+$ python3 -m pip install -e .
 ```
 
 Run the Python implementation with a MAC address or alias from `~/.known_sems`:
 
 ```
-$ python vc-sem.py D0:39:72:BB:AE:EC --status
-$ python vc-sem.py Lamp --measure
+$ python -m voltcraft_sem_3600bt D0:39:72:BB:AE:EC --status
+$ python -m voltcraft_sem_3600bt Lamp -m
 ```
 
+The package also installs the `vc-sem` command:
+
+```
+$ vc-sem Lamp --status
+```
+
+Tests run automatically through GitHub Actions on pushes and pull requests
+against Python 3.9 and 3.12.
+
 ### Changelog
+
+#### 2026-12-28
+
+* Restructured the Python implementation as a `src`-layout package.
+* Added GitHub Actions testing for Python 3.9 and 3.12.
+* Added a live terminal measurement dashboard with colored graphs.
+* Added `-m` as a short form of `--measure`.
+* Added `q` to quit monitoring and `+`/`-` aggregation-scope controls.
+* Measurements are collected every second and retained for up to 24 hours.
 
 #### 2026-12-05
 
@@ -213,7 +231,8 @@ Measurement commands:
  --consumption                      - query power-on consumption
  --total                            - query power-on uptime and consumption
 
- --measure [<s>]                    - take measurements, optional duration in seconds (use 0 for single), otherwise forever
+ -m, --measure [<s>]                - show live measurement graphs; optional duration in seconds
+                                     press q to quit; press +/- to change aggregation scope
 
  --data hour [all|<MM-DD|-d>] [<MM-DD|+d>]
                                     - query data on hourly base, max. 89 days in the past
@@ -246,7 +265,7 @@ Other commands:
 For the Python version, enter:
 
 ```
-$ python vc-sem.py --help
+$ python -m voltcraft_sem_3600bt --help
 ```
 
 You get specific help for a command if you ask for it explicitly:
@@ -542,18 +561,27 @@ $ ./vc-sem.exp Lamp --status --print
 
 ### Realtime monitoring
 
-The _measure_ command captures the power data for a given period or infinitely. This monitors the power consumption for 5 seconds:
+The `-m`/`--measure` command opens a live terminal dashboard with a colored
+graph for voltage, current, power, frequency, and power factor. The left panel
+shows the MAC address, the resolved name from `~/.known_sems`, the current
+values, the monitoring period, the aggregation scope, and averages for the
+current scope. Graph legends show minimum and maximum values, and the
+horizontal axis shows timestamps.
+
 ```
-$ ./vc-sem.exp Lamp --header measure --measure 5
-Timestamp       Power   Countdown       Volt (V)        Ampere (A)      Watt (W)        Frequency (Hz)  Power factor
-2019-05-30 11:33:50     1       0       235.8   0.354   41.54   49.99   0.497
-2019-05-30 11:33:51     1       0       235.8   0.346   40.79   49.98   0.498
-2019-05-30 11:33:52     1       0       235.8   0.349   41.02   49.99   0.498
-2019-05-30 11:33:53     1       0       235.9   0.341   40.07   49.98   0.498
-2019-05-30 11:33:54     1       0       235.9   0.344   40.28   49.99   0.495
+$ python -m voltcraft_sem_3600bt Lamp -m 5
 ```
 
-Note that the *measure* command directly prints a csv record. If you have left out the period, here "5" for 5 seconds, it runs forever. You can stop it by pressing CTRL-C
+Measurements are collected once per second regardless of the selected scope.
+Press `+` or `-` to select an aggregation interval of `1s`, `2s`, `5s`,
+`15s`, `30s`, `60s`, `2m`, `5m`, `10m`, `15m`, `30m`, `60m`, `2h`, `3h`,
+`6h`, `12h`, or `24h`. Each graph point is the average for one interval;
+completed intervals remain stable while the current interval is updated.
+Dashboard values are rounded to one decimal place. Measurements are retained
+in memory for up to 24 hours.
+
+Use `-m 0` for a single dashboard snapshot. If the duration is omitted,
+monitoring continues until you press `q` or CTRL-C.
 
 ## Request recorded data
 

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voltcraft-sem-3600bt"
+version = "0.1.0"
+description = "Control Voltcraft SEM-3600BT smart energy meters"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "bleak>=0.22",
+]
+
+[project.scripts]
+vc-sem = "voltcraft_sem_3600bt.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
