@@ -51,7 +51,7 @@ class VCSEMTest(unittest.TestCase):
         self.assertIn("MAC:    D0:39:72:BB:AE:EC", rendered)
         self.assertIn("Average:", rendered)
         self.assertIn("Voltage (V)", rendered)
-        self.assertIn("min=230.0, max=232.0", rendered)
+        self.assertIn("min=230.0, avg=231.0, max=232.0", rendered)
         self.assertRegex(rendered, r"\d{2}:\d{2}:\d{2}")
         self.assertIn("\033[36m", rendered)
         self.assertIn("Power factor", rendered)
@@ -78,7 +78,7 @@ class VCSEMTest(unittest.TestCase):
         )
 
         graph = dashboard._graph_lines("Voltage", "voltage", "V", "\033[36m", 10)
-        self.assertIn("min=20.0, max=29.0", graph[0])
+        self.assertIn("min=20.0, avg=24.5, max=29.0", graph[0])
         self.assertEqual(graph[-2], "         +---------->")
         self.assertRegex(graph[-1], r"\s\d{2}:\d{2}:\d{2}\s+\d{2}:\d{2}:\d{2}$")
 
@@ -126,6 +126,51 @@ class VCSEMTest(unittest.TestCase):
             dashboard._bucket_values(samples, "watts", 2),
             [2.0, 6.0],
         )
+
+    def test_dashboard_historical_streams_and_panel(self) -> None:
+        state = SEMState("D0:39:72:BB:AE:EC", "Lamp")
+        dashboard = vc_sem.MeasurementDashboard(state, -1)
+        dashboard.add({
+            "power": 1,
+            "countdown": 0,
+            "voltage": 230.0,
+            "ampere": 0.1,
+            "watts": 23.0,
+            "frequency": 50.0,
+            "factor": 0.5,
+        })
+        dashboard.mode = "historical"
+        dashboard.set_history_data({100: 10.0, 101: 20.0})
+        dashboard.adjust_history_stream(1)
+        self.assertEqual(dashboard.history_stream, "hour")
+        self.assertEqual(dashboard.history_scope, 3600)
+        self.assertIn("Mode:   Historical", dashboard._historical_panel_lines())
+        self.assertTrue(any(
+            line.startswith("Stream: hour")
+            for line in dashboard._historical_panel_lines()
+        ))
+        self.assertEqual(
+            sum(line == "Uptime:" for line in dashboard._historical_panel_lines()),
+            0,
+        )
+        self.assertEqual(
+            sum(line == "Consumption:" for line in dashboard._historical_panel_lines()),
+            0,
+        )
+        dashboard.move_history_page(-1)
+        self.assertGreater(dashboard.history_page_offset, 0)
+        dashboard.move_history_page(1)
+        self.assertEqual(dashboard.history_page_offset, 0)
+
+    def test_dashboard_can_render_history_before_live_sample(self) -> None:
+        state = SEMState("D0:39:72:BB:AE:EC")
+        dashboard = vc_sem.MeasurementDashboard(state, -1)
+        dashboard.mode = "historical"
+        dashboard.set_history_data({100: 10.0, 101: 20.0})
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            dashboard.render()
+        self.assertIn("Historical measurement", output.getvalue())
 
     def test_parse_clock(self) -> None:
         self.assertEqual(parse_clock("23:59"), 1439)

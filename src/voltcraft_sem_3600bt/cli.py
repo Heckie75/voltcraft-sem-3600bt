@@ -15,7 +15,7 @@ import struct
 import sys
 import time
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Callable, Optional
 
 if os.name == "posix":
     import termios
@@ -898,7 +898,7 @@ HELP = {
     "off": "--off                              - turn off socket",
     "toggle": "--toggle                           - toggle socket",
     "status": "--status                           - get status",
-    "measure": "-m, --measure [<s>]                - show live measurement graphs",
+    "measure": "-m, --measure [<s>]                - show live/historical measurement graphs",
     "header": "--header <measure|data>            - print a header",
     "uptime": "--uptime                           - query power-on uptime",
     "consumption": "--consumption                      - query power-on consumption",
@@ -995,11 +995,38 @@ class CommandExecutor:
                     key = keyboard.read_key()
                     if key == "q":
                         break
+                    if key == "up" and dashboard.mode == "live":
+                        dashboard.mode = "historical"
+                        await self.load_historical(dashboard)
+                        dashboard.render()
+                        continue
+                    if key == "down" and dashboard.mode == "historical":
+                        dashboard.mode = "live"
+                        dashboard.render()
+                        continue
+                    if dashboard.mode == "historical":
+                        if key in ("pageup", "pagedown"):
+                            dashboard.move_history_page(
+                                -1 if key == "pageup" else 1)
+                            dashboard.render()
+                        elif key in ("left", "right"):
+                            dashboard.adjust_history_stream(
+                                1 if key == "right" else -1)
+                            await self.load_historical(dashboard)
+                            dashboard.render()
+                        elif key in ("+", "-"):
+                            dashboard.adjust_scope(
+                                1 if key == "+" else -1)
+                            await self.load_historical(dashboard)
+                            dashboard.render()
+                        await asyncio.sleep(0.1)
+                        continue
                     if key in ("+", "-"):
                         dashboard.adjust_scope(1 if key == "+" else -1)
                         dashboard.render()
                     capture = asyncio.create_task(
                         self.sem.capture_measurement())
+                    switched_to_history = False
                     while not capture.done():
                         key = keyboard.read_key()
                         if key == "q":
@@ -1007,10 +1034,21 @@ class CommandExecutor:
                             with contextlib.suppress(asyncio.CancelledError):
                                 await capture
                             return
+                        if key == "up":
+                            capture.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await capture
+                            dashboard.mode = "historical"
+                            await self.load_historical(dashboard)
+                            dashboard.render()
+                            switched_to_history = True
+                            break
                         if key in ("+", "-"):
                             dashboard.adjust_scope(1 if key == "+" else -1)
                             dashboard.render()
                         await asyncio.sleep(0.1)
+                    if switched_to_history:
+                        continue
                     measurement = await capture
                     if measurement:
                         dashboard.add(measurement)
@@ -1019,6 +1057,7 @@ class CommandExecutor:
                             or (end is not None
                                 and time.monotonic() >= end)):
                         break
+
         elif name == "uptime":
             await self.init_command_notifications()
             await self.sem.request_uptime()
@@ -1177,6 +1216,63 @@ class CommandExecutor:
             print_help()
             raise SEMException(f"Unknown command <{name}>")
 
+    async def load_historical(self, dashboard: "MeasurementDashboard") -> None:
+        await self.init_command_notifications()
+        await self.sem.request_uptime()
+        await self.sem.request_consumption()
+        stream = dashboard.history_stream
+        unit_seconds = 60 if stream == "minute" else 3600
+        max_records = 48 * 60 if stream == "minute" else 89 * 24
+        records = min(
+            max_records,
+            dashboard.history_scope // unit_seconds * dashboard.HISTORY_POINTS,
+        )
+        data = (
+            self.sem.state.data_minutes
+            if stream == "minute"
+            else self.sem.state.data_hours
+        )
+        latest_index = int(time.time()) // unit_seconds
+        oldest_index = latest_index - max_records + 1
+        for index in list(data):
+            if index < oldest_index:
+                del data[index]
+
+        def show_progress(completed: int, total: int) -> None:
+            percentage = completed * 100 // total if total else 100
+            print(
+                f"\rUpdating {stream} historical data: "
+                f"{completed}/{total} ({percentage}%)",
+                end="",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        if not data:
+            ranges = [(0, records)]
+        else:
+            refresh_count = min(8, records)
+            ranges = [(0, refresh_count)]
+            cached_oldest = min(data)
+            cached_newest = max(data)
+            missing_newer_end = min(
+                records, latest_index - cached_newest)
+            if missing_newer_end > refresh_count:
+                ranges.append((refresh_count, missing_newer_end))
+            required_oldest = latest_index - records + 1
+            if required_oldest < cached_oldest:
+                start_shift = latest_index - cached_oldest + 1
+                ranges.append((start_shift, records))
+
+        total_requested = sum(end - start for start, end in ranges)
+        show_progress(0, total_requested)
+        await request_history_ranges(
+            self.sem, stream, ranges, show_progress)
+        print(file=sys.stderr)
+        dashboard.set_history_data(
+            data
+        )
+
 
 def calculate_relative_time(value: str, base: str = "00:00") -> str:
     if value.startswith("+"):
@@ -1276,6 +1372,42 @@ async def execute_data(sem: SEM, args: list[str]) -> None:
               f"{data[index]}")
 
 
+async def request_history_data(
+    sem: SEM,
+    stream: str,
+    records: int,
+    progress: Optional[Callable[[int, int], None]] = None,
+) -> None:
+    data = (
+        sem.state.data_minutes
+        if stream == "minute"
+        else sem.state.data_hours
+    )
+    data.clear()
+    await request_history_ranges(sem, stream, [(0, records)], progress)
+
+
+async def request_history_ranges(
+    sem: SEM,
+    stream: str,
+    ranges: list[tuple[int, int]],
+    progress: Optional[Callable[[int, int], None]] = None,
+) -> None:
+    scope = REQ_DATA_MINUTE if stream == "minute" else REQ_DATA_HOUR
+    total = sum(end - start for start, end in ranges)
+    completed = 0
+    for start, end in ranges:
+        for shift in range(start, end, 8):
+            count = min(8, end - shift)
+            sem._notified &= ~NOTIFIED_DATA
+            await sem.write_command(bytes((
+                scope, shift & 0xff, (shift >> 8) & 0xff, count)))
+            await sem.wait_notifications(NOTIFIED_DATA)
+            completed += count
+            if progress is not None:
+                progress(completed, total)
+
+
 def print_measurement(measurement: dict) -> None:
     print("\tStatus:")
     print("\t  Power:\t", "on" if measurement["power"] == 1 else "off")
@@ -1307,19 +1439,46 @@ class MeasurementInput:
             return None
         if os.name == "nt":
             import msvcrt
-            return msvcrt.getwch().lower() if msvcrt.kbhit() else None
+            if not msvcrt.kbhit():
+                return None
+            key = msvcrt.getwch()
+            if key in ("\x00", "\xe0") and msvcrt.kbhit():
+                return {
+                    "H": "up", "P": "down", "K": "left", "M": "right",
+                    "I": "pageup", "Q": "pagedown",
+                }.get(msvcrt.getwch())
+            return key.lower()
         readable, _, _ = select.select([sys.stdin], [], [], 0)
-        return sys.stdin.read(1).lower() if readable else None
+        if not readable:
+            return None
+        key = sys.stdin.read(1)
+        if key != "\x1b":
+            return key.lower()
+        sequence = ""
+        for _ in range(3):
+            readable, _, _ = select.select([sys.stdin], [], [], 0.01)
+            if not readable:
+                break
+            sequence += sys.stdin.read(1)
+        return {
+            "[A": "up", "[B": "down", "[C": "right", "[D": "left",
+            "[5~": "pageup", "[6~": "pagedown",
+        }.get(sequence)
 
 
 class MeasurementDashboard:
     GRAPH_HEIGHT = 6
     MAX_HISTORY_SECONDS = 24 * 60 * 60
+    HISTORY_POINTS = 60
     SCOPES = (
         1, 2, 5, 15, 30, 60, 2 * 60, 5 * 60, 10 * 60, 15 * 60,
         30 * 60, 60 * 60, 2 * 60 * 60, 3 * 60 * 60, 6 * 60 * 60,
         12 * 60 * 60, 24 * 60 * 60,
     )
+    HISTORY_SCOPES = {
+        "minute": (60, 120, 300, 900, 1800, 3600, 7200, 10800),
+        "hour": (3600, 7200, 10800, 21600, 43200, 86400, 172800),
+    }
     VALUES = (
         ("Voltage", "voltage", "V", "\033[36m"),
         ("Current", "ampere", "A", "\033[35m"),
@@ -1333,7 +1492,12 @@ class MeasurementDashboard:
         self.state = state
         self.duration = duration
         self.started = time.monotonic()
+        self.mode = "live"
         self.scope_index = self.SCOPES.index(1)
+        self.history_stream = "minute"
+        self.history_scope_index = 0
+        self.history_page_offset = 0
+        self.history_data: dict[int, float] = {}
         self.samples: deque[dict] = deque()
         self.timestamps: deque[datetime] = deque()
         self.sample_count = 0
@@ -1353,8 +1517,54 @@ class MeasurementDashboard:
         return self.SCOPES[self.scope_index]
 
     def adjust_scope(self, direction: int) -> None:
+        if self.mode == "historical":
+            self.history_scope_index = max(
+                0,
+                min(
+                    len(self.HISTORY_SCOPES[self.history_stream]) - 1,
+                    self.history_scope_index + direction,
+                ),
+            )
+            self.history_page_offset = 0
+            return
         self.scope_index = max(
             0, min(len(self.SCOPES) - 1, self.scope_index + direction))
+
+    @property
+    def history_scope(self) -> int:
+        return self.HISTORY_SCOPES[self.history_stream][self.history_scope_index]
+
+    def adjust_history_stream(self, direction: int) -> None:
+        streams = ("minute", "hour")
+        index = streams.index(self.history_stream)
+        self.history_stream = streams[max(0, min(1, index + direction))]
+        self.history_scope_index = 0
+        self.history_page_offset = 0
+
+    def move_history_page(self, direction: int) -> None:
+        graph_width = self._historical_graph_width()
+        page = max(1, graph_width // 2)
+        if direction < 0:
+            unit_seconds = 60 if self.history_stream == "minute" else 3600
+            records_per_point = self.history_scope // unit_seconds
+            latest_index = int(time.time()) // unit_seconds
+            if self.history_data:
+                max_offset = max(
+                    0,
+                    (latest_index - min(self.history_data) + 1)
+                    // records_per_point
+                    - graph_width,
+                )
+                self.history_page_offset = min(
+                    max_offset, self.history_page_offset + page)
+            else:
+                self.history_page_offset += page
+            return
+        self.history_page_offset = max(
+            0, self.history_page_offset - page)
+
+    def set_history_data(self, data: dict[int, float]) -> None:
+        self.history_data = dict(data)
 
     def visible_samples(self) -> list[tuple[datetime, dict]]:
         current_bucket = int(time.time()) // self.scope
@@ -1366,6 +1576,8 @@ class MeasurementDashboard:
 
     def averages(self) -> dict[str, float]:
         visible = self.visible_samples()
+        if not visible and self.samples:
+            visible = [(self.timestamps[-1], self.samples[-1])]
         if not visible:
             return {}
         return {
@@ -1377,7 +1589,10 @@ class MeasurementDashboard:
         return list(zip(self.timestamps, self.samples))
 
     def render(self) -> None:
-        if not self.samples:
+        if not self.samples and self.mode == "live":
+            return
+        if self.mode == "historical":
+            self._render_historical()
             return
         lines = self._panel_lines()
         width = max(len(line) for line in lines)
@@ -1395,6 +1610,32 @@ class MeasurementDashboard:
             for label, key, unit, color in self.VALUES
         ]
         output = ["\033[H\033[2J", "Live measurement"]
+        self._print_layout(output, lines, graphs, width)
+
+    def _render_historical(self) -> None:
+        lines = self._historical_panel_lines()
+        width = max(len(line) for line in lines)
+        graph_width = self._historical_graph_width()
+        graphs = [self._historical_graph_lines(graph_width)]
+        output = ["\033[H\033[2J", "Historical measurement"]
+        self._print_layout(output, lines, graphs, width)
+
+    def _historical_graph_width(self) -> int:
+        lines = self._historical_panel_lines()
+        width = max(len(line) for line in lines)
+        graph_prefix_width = len("         | ")
+        return max(
+            20,
+            shutil.get_terminal_size((120, 40)).columns
+            - width
+            - 2
+            - graph_prefix_width,
+        )
+
+    def _print_layout(
+        self, output: list[str], lines: list[str],
+        graphs: list[list[str]], width: int,
+    ) -> None:
         for index in range(max(len(lines), sum(len(graph) for graph in graphs))):
             left = lines[index] if index < len(lines) else ""
             right = ""
@@ -1407,6 +1648,63 @@ class MeasurementDashboard:
             output.append(f"{left:<{width}}  {right}".rstrip())
         print("\n".join(output), flush=True)
 
+    def _historical_panel_lines(self) -> list[str]:
+        uptime = self.state.uptime
+        consumption = self.state.consumption
+        uptime_text = format_uptime(uptime)
+        consumption_text = (
+            f"{consumption / 1000.0:.1f} kWh"
+            if consumption is not None else "-"
+        )
+        return [
+            f"Device: {self.state.alias or '-'}",
+            f"MAC:    {self.state.mac}",
+            "Mode:   Historical",
+            f"Stream: {self.history_stream} (←/→ to switch)",
+            f"Scope:  {format_duration(self.history_scope)} (+/- to change)",
+            "PgUp/PgDn: move time, ↓: live, q: quit",
+            "",
+            "Total:",
+            f"  Uptime:       {uptime_text}",
+            f"  Consumption:  {consumption_text}",
+        ]
+
+    def _historical_graph_lines(self, graph_width: int) -> list[str]:
+        unit_seconds = 60 if self.history_stream == "minute" else 3600
+        records_per_point = self.history_scope // unit_seconds
+        latest_index = int(time.time()) // unit_seconds
+        offset = self.history_page_offset
+        if not self.history_data:
+            points: list[Optional[float]] = [None] * graph_width
+        else:
+            first_index = (
+                latest_index
+                - (offset + graph_width) * records_per_point
+                + 1
+            )
+            points = []
+            for bucket in range(graph_width):
+                start = first_index + bucket * records_per_point
+                values = [
+                    self.history_data[index]
+                    for index in range(start, start + records_per_point)
+                    if index in self.history_data
+                ]
+                points.append(sum(values) / len(values) if values else None)
+        first_time = datetime.fromtimestamp(
+            (
+                latest_index
+                - (offset + graph_width) * records_per_point
+                + 1
+            )
+            * unit_seconds
+        )
+        last_time = datetime.fromtimestamp(
+            (latest_index - offset * records_per_point + 1) * unit_seconds
+        )
+        return self._format_graph(
+            "Consumption", "Wh", "\033[33m", points, first_time, last_time)
+
     def _panel_lines(self) -> list[str]:
         measurement = self.samples[-1]
         averages = self.averages()
@@ -1416,10 +1714,11 @@ class MeasurementDashboard:
         lines = [
             f"Device: {self.state.alias or '-'}",
             f"MAC:    {self.state.mac}",
+            "Mode:   Live",
             f"Period: {period}",
             f"Scope:  {scope} (+/- to change)",
             f"Samples: {len(self.visible_samples())}/{self.sample_count}",
-            "Press q to quit",
+            "Press ↑ for history, q to quit",
             "",
             "Current:",
             f"  Power:     {'on' if measurement['power'] else 'off'}",
@@ -1438,6 +1737,21 @@ class MeasurementDashboard:
     ) -> list[str]:
         visible = self.graph_samples(graph_width)
         points = self._bucket_values(visible, key, graph_width)
+        current_bucket = int(time.time()) // self.scope
+        first_time = datetime.fromtimestamp(
+            (current_bucket - graph_width + 1) * self.scope
+        )
+        last_time = datetime.fromtimestamp(
+            (current_bucket + 1) * self.scope
+        )
+        return self._format_graph(
+            label, unit, color, points, first_time, last_time)
+
+    def _format_graph(
+        self, label: str, unit: str, color: str,
+        points: list[Optional[float]],
+        first_time: datetime, last_time: datetime,
+    ) -> list[str]:
         numeric_points = [point for point in points if point is not None]
         if not numeric_points:
             return [f"{color}{label} ({unit}){self.RESET}"]
@@ -1446,6 +1760,7 @@ class MeasurementDashboard:
         if minimum == maximum:
             minimum -= 1
             maximum += 1
+        average = sum(numeric_points) / len(numeric_points)
         columns = [
             (
                 None
@@ -1460,7 +1775,8 @@ class MeasurementDashboard:
         ]
         graph = [
             f"{color}{label} ({unit}) "
-            f"[min={minimum:.1f}, max={maximum:.1f}]{self.RESET}"
+            f"[min={minimum:.1f}, avg={average:.1f}, max={maximum:.1f}]"
+            f"{self.RESET}"
         ]
         for row in range(self.GRAPH_HEIGHT - 1, -1, -1):
             boundary = maximum if row == self.GRAPH_HEIGHT - 1 else (
@@ -1471,18 +1787,13 @@ class MeasurementDashboard:
                 f"{self.RESET}"
             )
         graph.append(f"         +{'-' * len(points)}>")
-        current_bucket = int(time.time()) // self.scope
-        first_time = datetime.fromtimestamp(
-            (current_bucket - graph_width + 1) * self.scope
-        ).strftime("%H:%M:%S")
-        last_time = datetime.fromtimestamp(
-            (current_bucket + 1) * self.scope
-        ).strftime("%H:%M:%S")
+        first_label = first_time.strftime("%H:%M:%S")
+        last_label = last_time.strftime("%H:%M:%S")
         graph.append(
             " " * 10
-            + first_time
-            + " " * max(1, len(points) - len(first_time) - len(last_time))
-            + last_time
+            + first_label
+            + " " * max(1, len(points) - len(first_label) - len(last_label))
+            + last_label
         )
         return graph
 
@@ -1510,6 +1821,13 @@ def format_duration(seconds: int) -> str:
     if seconds % 3600 == 0:
         return f"{seconds // 3600}h"
     return f"{seconds // 60}m"
+
+
+def format_uptime(minutes: Optional[int]) -> str:
+    if minutes is None:
+        return "-"
+    days, remaining = divmod(minutes, 1440)
+    return f"{days} days, {remaining // 60:02d}:{remaining % 60:02d}"
 
 
 def print_scheduler(state: SEMState, index: int) -> None:

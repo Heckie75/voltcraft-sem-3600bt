@@ -583,6 +583,19 @@ in memory for up to 24 hours.
 Use `-m 0` for a single dashboard snapshot. If the duration is omitted,
 monitoring continues until you press `q` or CTRL-C.
 
+Press the up and down arrow keys to switch between live and historical modes.
+In historical mode, use the left and right arrow keys to switch between the
+minute and hour recording streams. Minute data supports `1m`, `2m`, `5m`,
+`15m`, `30m`, `60m`, `120m`, and `180m` aggregation scopes. Hour data supports
+`1h`, `2h`, `3h`, `6h`, `12h`, `24h`, and `48h`. Historical graph points are
+averages of the selected stream and scope. The historical panel also shows
+uptime and consumption together in the total information area.
+Press PageUp and PageDown to move backward or forward by half a graph page.
+The current-time edge continues to move as the device records new data, while
+cached historical records are reused when changing scope or position. New
+records are refreshed without reloading the complete history. While loading,
+the dashboard reports progress as `n/m (x%)`.
+
 ## Request recorded data
 
 ### Power-on uptime
