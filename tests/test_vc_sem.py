@@ -437,11 +437,15 @@ class VCSEMTest(unittest.TestCase):
         sem = object.__new__(vc_sem.SEML2CAP)
         sem.state = state
         sem._notified = 0
-        sem._notification_event = asyncio.Event()
-        sem._notify_handle(
-            vc_sem.HANDLE_CMD,
-            bytes((vc_sem.REQ_UPTIME, 131, 2, 0)),
-        )
+
+        async def parse_notification() -> None:
+            sem._notification_event = asyncio.Event()
+            sem._notify_handle(
+                vc_sem.HANDLE_CMD,
+                bytes((vc_sem.REQ_UPTIME, 131, 2, 0)),
+            )
+
+        asyncio.run(parse_notification())
         self.assertEqual(state.uptime, 643)
         self.assertEqual(
             sem._notified & vc_sem.NOTIFIED_UPTIME,
