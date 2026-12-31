@@ -3,6 +3,7 @@ import contextlib
 import io
 import os
 import unittest
+from unittest.mock import patch
 
 
 from voltcraft_sem_3600bt import cli as vc_sem
@@ -171,6 +172,27 @@ class VCSEMTest(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             dashboard.render()
         self.assertIn("Historical measurement", output.getvalue())
+
+    def test_measurement_input_decodes_up_arrow_sequence(self) -> None:
+        class FakeStdin:
+            def __init__(self) -> None:
+                self.data = "\x1b[A"
+                self.position = 0
+
+            def isatty(self) -> bool:
+                return True
+
+            def read(self, size: int) -> str:
+                value = self.data[self.position:self.position + size]
+                self.position += len(value)
+                return value
+
+        stdin = FakeStdin()
+        with patch.object(vc_sem.sys, "stdin", stdin), \
+                patch.object(vc_sem.select, "select",
+                             return_value=([stdin], [], [])):
+            input_reader = vc_sem.MeasurementInput()
+            self.assertEqual(input_reader.read_key(), "up")
 
     def test_parse_clock(self) -> None:
         self.assertEqual(parse_clock("23:59"), 1439)
@@ -416,6 +438,54 @@ class VCSEMTest(unittest.TestCase):
         self.assertEqual(state.measurement["watts"], 4277 / 1000)
         self.assertEqual(state.measurement["factor"], 518 / 1000)
         self.assertEqual(state.measurement["frequency"], 4997 / 100)
+
+    def test_history_parser_maps_newest_record_to_first_slot(self) -> None:
+        state = SEMState("D0:39:72:BB:AE:EC")
+        sem = object.__new__(SEM)
+        sem.state = state
+        before = int(vc_sem.datetime.now().timestamp()) // 3600
+
+        sem._parse_data(bytes((
+            vc_sem.REQ_DATA_HOUR, 0, 0, 3,
+            10, 0, 20, 0, 30, 0,
+        )))
+
+        self.assertEqual(state.data_hours[before - 1], 3.0)
+        self.assertEqual(state.data_hours[before - 2], 2.0)
+        self.assertEqual(state.data_hours[before - 3], 1.0)
+
+    def test_gatt_mapping_uses_vendor_characteristic_uuids(self) -> None:
+        class Characteristic:
+            def __init__(self, handle, uuid, properties):
+                self.handle = handle
+                self.uuid = uuid
+                self.properties = properties
+
+        class Services:
+            characteristics = {
+                24: Characteristic(
+                    24, SEM.COMMAND_UUID,
+                    ["write", "notify"],
+                ),
+                18: Characteristic(
+                    18, SEM.MEASUREMENT_UUID,
+                    ["notify"],
+                ),
+            }
+
+        class TestSEM(SEM):
+            @property
+            def services(self):
+                return Services()
+
+        sem = object.__new__(TestSEM)
+        sem._chars_by_handle = {}
+        sem._command_char = None
+        sem._measurement_char = None
+        asyncio.run(sem._map_handles())
+
+        self.assertEqual(sem._command_char.handle, 24)
+        self.assertEqual(sem._measurement_char.handle, 18)
 
     def test_dump_measurement_packet(self) -> None:
         state = SEMState("D0:39:72:BB:AE:EC")

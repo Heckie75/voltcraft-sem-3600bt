@@ -154,6 +154,9 @@ class SEMState:
 
 
 class SEM(BleakClient):
+    VENDOR_SERVICE = "0000fee0-494c-4f47-4943-544543480000"
+    MEASUREMENT_UUID = "0000fee1-494c-4f47-4943-544543480000"
+    COMMAND_UUID = "0000fee3-494c-4f47-4943-544543480000"
     DEVICE_NAME = "00002a00-0000-1000-8000-00805f9b34fb"
     SERIAL = "00002a25-0000-1000-8000-00805f9b34fb"
     FIRMWARE = "00002a26-0000-1000-8000-00805f9b34fb"
@@ -208,72 +211,42 @@ class SEM(BleakClient):
         for characteristic in services.characteristics.values():
             self._chars_by_handle[characteristic.handle] = characteristic
 
-        vendor_service = next(
-            (
-                service for service in services
-                if service.uuid.lower().startswith(("0000fee0", "0000ffc0"))
-            ),
-            None,
-        )
-        candidates = (
-            [
-                characteristic
-                for characteristic in services.characteristics.values()
-                if vendor_service is not None
-                and characteristic.service_uuid.lower()
-                == vendor_service.uuid.lower()
-            ]
-            if vendor_service is not None
-            else list(services.characteristics.values())
-        )
-        candidates.sort(key=lambda characteristic: characteristic.handle)
-
-        writable = [
-            characteristic
-            for characteristic in candidates
-            if any(
-                name in ("write", "write-without-response")
-                for name in characteristic.properties
-            )
-        ]
-        notify = [
-            characteristic
-            for characteristic in candidates
-            if any(
-                name in ("notify", "indicate")
-                for name in characteristic.properties
-            )
-        ]
-
-        if not writable:
+        characteristics = {
+            characteristic.uuid.lower(): characteristic
+            for characteristic in services.characteristics.values()
+        }
+        self._command_char = characteristics.get(self.COMMAND_UUID)
+        self._measurement_char = characteristics.get(self.MEASUREMENT_UUID)
+        if self._command_char is None:
             raise SEMException(
-                "Could not find a writable characteristic for the meter")
+                f"Could not find command characteristic {self.COMMAND_UUID}")
+        if self._measurement_char is None:
+            raise SEMException(
+                f"Could not find measurement characteristic "
+                f"{self.MEASUREMENT_UUID}")
+        if not any(
+            name in ("write", "write-without-response")
+            for name in self._command_char.properties
+        ):
+            raise SEMException(
+                f"Command characteristic {self.COMMAND_UUID} is not writable")
+        if not any(
+            name in ("notify", "indicate")
+            for name in self._command_char.properties
+        ):
+            raise SEMException(
+                f"Command characteristic {self.COMMAND_UUID} has no "
+                "notification property")
+        if not any(
+            name in ("notify", "indicate")
+            for name in self._measurement_char.properties
+        ):
+            raise SEMException(
+                f"Measurement characteristic {self.MEASUREMENT_UUID} has no "
+                "notification property")
 
-        command_candidates = [
-            characteristic
-            for characteristic in writable
-            if any(
-                name in ("notify", "indicate")
-                for name in characteristic.properties
-            )
-        ]
-        self._command_char = (
-            command_candidates[-1] if command_candidates
-            else writable[-1]
-        )
-
-        measurement_candidates = [
-            characteristic
-            for characteristic in notify
-            if characteristic != self._command_char
-        ]
-        self._measurement_char = (
-            measurement_candidates[0]
-            if measurement_candidates
-            else None
-        )
-
-        for characteristic in candidates:
+        for characteristic in (
+                self._command_char, self._measurement_char):
             LOGGER.debug(
                 f"GATT characteristic handle=0x{characteristic.handle:03x} "
                 f"uuid={characteristic.uuid} "
@@ -468,8 +441,11 @@ class SEM(BleakClient):
         now = datetime.now()
         base = int(now.timestamp() // (60 if command == REQ_DATA_MINUTE else 3600))
         for i in range(count):
-            value = (payload[4 + i * 2] | payload[5 + i * 2] << 8) / 10.0
-            index = base - record - count + i
+            # The device returns the newest record pair first at the end of
+            # the payload, followed by progressively older pairs.
+            pair = 4 + (count - 1 - i) * 2
+            value = (payload[pair] | payload[pair + 1] << 8) / 10.0
+            index = base - record - i - 1
             if command == REQ_DATA_HOUR:
                 self.state.data_hours[index] = value
             else:
@@ -1455,14 +1431,19 @@ class MeasurementInput:
         if key != "\x1b":
             return key.lower()
         sequence = ""
-        for _ in range(3):
-            readable, _, _ = select.select([sys.stdin], [], [], 0.01)
+        deadline = time.monotonic() + 0.1
+        while len(sequence) < 5:
+            timeout = max(0.0, deadline - time.monotonic())
+            readable, _, _ = select.select([sys.stdin], [], [], timeout)
             if not readable:
                 break
             sequence += sys.stdin.read(1)
+            if sequence[-1] in "ABCDHF~":
+                break
         return {
             "[A": "up", "[B": "down", "[C": "right", "[D": "left",
             "[5~": "pageup", "[6~": "pagedown",
+            "OA": "up", "OB": "down", "OC": "right", "OD": "left",
         }.get(sequence)
 
 

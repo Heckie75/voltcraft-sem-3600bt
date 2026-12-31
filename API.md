@@ -4,8 +4,14 @@
 
 Before you can push commands to the smart meter it is required to synchronize time and authorize by using a secret key. 
 
+The vendor service is `0000fee0-494c-4f47-4943-544543480000`.
+Commands and command notifications use characteristic `0000fee3-494c-4f47-4943-544543480000` (`FFE3`).
+Realtime measurement notifications use characteristic `0000fee1-494c-4f47-4943-544543480000` (`FFE1`).
+Numeric ATT handles shown below are connection-specific observations and are not stable identifiers.
+
 ```
-Write Request Handle 0x018
+
+Write to command characteristic FFE3
 
 03 e3 07 05 0a 14 1d 26 53 03
 |  |  |  |  |  |  |  |  |  +  Byte 9: Secret key (byte 1)
@@ -24,34 +30,33 @@ See blog [Voltcraft SEM-3600BT, Who needs security?](https://pushstack.wordpress
 
 ## Enable / Disable command notifications
 
-The device does not send responses until you subscribe for notifications.
+The device does not send responses until notifications are enabled on the command characteristic
+(`FFE3`). Use the platform's GATT notification subscription mechanism, or write `01 00` to the
+characteristic's CCCD when working directly with ATT. This is not a command packet.
 
 ```
-Write Request Handle 0x019
-
 01 00
-|  + always "0"
-+ 1 = Enable,  0 = disable
+|  + 00 = notifications disabled, 01 = notifications enabled
 ```
 
 ## Power
 ### Turn power on
 
 ```
-Write Request Handle 0x018
+Write to command characteristic FFE3
 04 01
 ```
 
 ### Turn power off
 ```
-Write Request Handle 0x018
+Write to command characteristic FFE3
 04 00
 ```
 
 ## Schedulers
 ### Request scheduler setting
 ```
-Write Request 0x0018
+Write to command characteristic FFE3
 
 0e 00 00 05
 |  |  |  + always "05"
@@ -62,7 +67,7 @@ Write Request 0x0018
 
 ### Interprete scheduler notification
 ```
-Notification handle = 0x0018
+Notification from command characteristic FFE3
 value:
 0e 00 00 82 81 02 03 04
 0e id 00 dd ah mm hh mm
@@ -87,7 +92,7 @@ value:
 
 ### Set scheduler
 ```
-Write Request 0x0018
+Write to command characteristic FFE3
 0c 00 00 82 81 02 03 04
 0c id 00 dd ah mm hh mm
 |  |  |  |  |  |  |  + End minutes
@@ -116,7 +121,7 @@ ah - action and hours in hex, hours 0 - 23
 ### Reset scheduler
 
 ```
-Write Request 0x0018
+Write to command characteristic FFE3
 0c id 00 00 00 00 00 00
 ```
 
@@ -124,7 +129,7 @@ Write Request 0x0018
 
 ### Set countdown
 ```
-Write Request 0x0018
+Write to command characteristic FFE3
 06 ah mm
 |  |  + minutes in hex, 0 - 59 
 |  + action and hours in hex, hours 0 - 23
@@ -136,7 +141,7 @@ Write Request 0x0018
 ## Reset countdown
 
 ```
-Write Request 0x0018
+Write to command characteristic FFE3
 06 00 00
 ```
 
@@ -145,7 +150,7 @@ Write Request 0x0018
 If countdown is running and you have subscribed for command notifications, you get permanent - probably every second - a notification like this: 
 
 ```
-Notification handle = 0x0018
+Notification from command characteristic FFE3
 value: 
 06 ah mm ss
 |  |  |  + seconds, 0 - 59
@@ -162,20 +167,20 @@ value:
 ### Set overload
 
 ```
-Write Request 0x0018
-15 40 b0 04
+Write to command characteristic FFE3
+15 c0 b0 04
 15 aa ww ww
 |  |  |  + Watt (high byte)
 |  |  + Watt (low byte)
-|  + Bit 8: 1 = turn off
-|    Bit 7: 1 = buzzer
+|  + Bit 7 (0x80): 1 = turn off
+|    Bit 6 (0x40): 1 = buzzer
 + "15" for overload command
 ```
 
 ### Reset overload
 
 ```
-Write Request 0x0018
+Write to command characteristic FFE3
 15 00 00 00
 ```
 
@@ -183,21 +188,21 @@ Write Request 0x0018
 ### Request overload setting
 
 ```
-Write Request Handle 0x018
+Write to command characteristic FFE3
 16
 ```
 
 ### Interprete overload notification
 
 ```
-Notification handle = 0x0018
+Notification from command characteristic FFE3
 value:
-16 40 b0 04
+16 c0 b0 04
 16 aa ww ww
 |  |  |  + Watt (high byte)
 |  |  + Watt (low byte)
-|  + Bit 8: 1 = turn off
-|    Bit 7: 1 = buzzer
+|  + Bit 7 (0x80): 1 = turn off
+|    Bit 6 (0x40): 1 = buzzer
 + "16" for overload notification
 ```
 
@@ -206,18 +211,18 @@ value:
 ### Set standby
 
 ```
-Write Request 0x0018
+Write to command characteristic FFE3
 13 aa ww ww
 13 00 00 00
 |  |  |  + low mark (high byte), here 3.4 Watt
 |  |  + low mark (low byte), here 3.4 Watt
-|  + Bit 8: 1 = turn off
+|  + Bit 7 (0x80): 1 = turn off
 ```
 
 ### Reset standby
 
 ```
-Write Request 0x0018
+Write to command characteristic FFE3
 13 00 00 00
 ```
 
@@ -225,20 +230,20 @@ Write Request 0x0018
 ### Request standby settings
 
 ```
-Write Request 0x0018
+Write to command characteristic FFE3
 14
 ```
 
 ### Interprete standby notification
 
 ```
-Notification handle = 0x0018
+Notification from command characteristic FFE3
 value:
-14 40 b0 04
+14 80 b0 04
 14 aa ww ww
 |  |  |  + Watt (high byte)
 |  |  + Watt (low byte)
-|  + Bit 8: 1 = turn off
+|  + Bit 7 (0x80): 1 = turn off
 + "14" for standby notification
 ```
 
@@ -252,28 +257,28 @@ The threshold is an unsigned little-endian value in milliwatts. For example,
 
 ### Enable / Disable realtime measurement notifications
 
-In order to get realtime measurements you must subscribe for notifications.
+In order to get realtime measurements you must enable notifications on
+characteristic `FFE1` using the platform's GATT notification subscription
+mechanism, or by writing `01 00` to its CCCD when working directly with ATT.
+This is not a measurement command.
 
 ```
-Write Request Handle 0x013
-
 01 00
-|  + always "00"
-+ 1 = Enable,  0 = disable
+|  + 00 = notifications disabled, 01 = notifications enabled
 ```
 
 ### Interprete realtime measurement notification
 
 ```
-Notification handle = 0x0012
+Notification from measurement characteristic FFE1
 value:
 01 03 23 85 01 00 34 01 42 77 01 05 18 02 49 97
 ss uv vv vv ua aa aa uw ww ww up pp pp uf ff ff
 
-ss - State
-0 = off
-1 = on
-2 = countdown
+ss - State bits
+Bit 0 (0x01) = power on
+Bit 1 (0x02) = countdown active
+Both bits may be set at the same time.
 
 uv, ua, uw, up, uf define count of digits before comma
 
@@ -293,9 +298,10 @@ f - Frequency
 **Note** Measured data is just in decimal instead of hex!
 
 The realtime scaling is selected by the corresponding `u*` byte in the
-packet; it is not calculated from the measured value's magnitude. The
-implementation decodes a field as `(hundreds * 100 + remainder) /
-10^(4 - u*)`. For example, `u* = 3` means one decimal place. This is
+packet; it is not calculated from the measured value's magnitude. The two
+value bytes contain four decimal digits packed as nibbles:
+`1000*d1 + 100*d2 + 10*d3 + d4`. Divide that number by
+`10^(4 - u*)`; for example, `u* = 3` means one decimal place. This is
 separate from recorded measurements, whose raw values are always divided by
 `10.0`.
 
@@ -330,15 +336,16 @@ see https://wiki.volkszaehler.org/hardware/channels/meters/power/wittech_witener
 ### Interprete stored measerment notification
 
 ```
-Notification handle = 0x0018 value: 01 00 00 07 14 00 00 00 00 00 00 00 00 00 20 00 20 00
+Notification from command characteristic FFE3
+value: 01 00 00 07 14 00 00 00 00 00 00 00 00 00 20 00 20 00
                                     |  |   | |  7     6     5     4     3     2     1  
-                                    |  |   | |  |     |     |     |     |     |     + R7: 3.2 Wh
-                                    |  |   | |  |     |     |     |     |     + R6: 3.2 Wh
-                                    |  |   | |  |     |     |     |     + R5: 0.0 Wh
-                                    |  |   | |  |     |     |     + R4: 0.0 Wh
-                                    |  |   | |  |     |     + R3: 0.0 Wh
-                                    |  |   | |  |     + R2: 0.0 Wh
-                                    |  |   | |  + R1: 2.0 Wh
+                                    |  |   | |  |     |     |     |     |     |     + R1: 3.2 Wh
+                                    |  |   | |  |     |     |     |     |     |     + R2: 3.2 Wh
+                                    |  |   | |  |     |     |     |     |     |     + R3: 0.0 Wh
+                                    |  |   | |  |     |     |     |     |     |     + R4: 0.0 Wh
+                                    |  |   | |  |     |     |     |     |     |     + R5: 0.0 Wh
+                                    |  |   | |  |     |     |     |     |     |     + R6: 0.0 Wh
+                                    |  |   | |  + R7: 2.0 Wh
                                     |  |   | + Avail. records in this notification
                                     |  +---+ Requested Timeframe (2 bytes)
                                     + "01" Notification for recorded data on hourly base
@@ -359,15 +366,16 @@ Notification handle = 0x0018 value: 01 00 00 07 14 00 00 00 00 00 00 00 00 00 20
 ### Interprete stored measerment notification
 
 ```
-Notification handle = 0x0018 value: 02 00 00 07 14 00 00 00 00 00 00 00 00 00 20 00 20 00
+Notification from command characteristic FFE3
+value: 02 00 00 07 14 00 00 00 00 00 00 00 00 00 20 00 20 00
                                     |  |   | |  7     6     5     4     3     2     1  
-                                    |  |   | |  |     |     |     |     |     |     + R7: 3.2 Wh
-                                    |  |   | |  |     |     |     |     |     + R6: 3.2 Wh
-                                    |  |   | |  |     |     |     |     + R5: 0.0 Wh
-                                    |  |   | |  |     |     |     + R4: 0.0 Wh
-                                    |  |   | |  |     |     + R3: 0.0 Wh
-                                    |  |   | |  |     + R2: 0.0 Wh
-                                    |  |   | |  + R1: 2.0 Wh
+                                    |  |   | |  |     |     |     |     |     |     + R1: 3.2 Wh
+                                    |  |   | |  |     |     |     |     |     |     + R2: 3.2 Wh
+                                    |  |   | |  |     |     |     |     |     |     + R3: 0.0 Wh
+                                    |  |   | |  |     |     |     |     |     |     + R4: 0.0 Wh
+                                    |  |   | |  |     |     |     |     |     |     + R5: 0.0 Wh
+                                    |  |   | |  |     |     |     |     |     |     + R6: 0.0 Wh
+                                    |  |   | |  + R7: 2.0 Wh
                                     |  |   | + Avail. records in this notification
                                     |  +---+ Requested Timeframe (2 bytes)
                                     + "02" Notification for recorded data on minute base
@@ -375,49 +383,53 @@ Notification handle = 0x0018 value: 02 00 00 07 14 00 00 00 00 00 00 00 00 00 20
 
 ### Request power-on time 
 ```
-char-write-req 18 18
+Write `18` to command characteristic FFE3
 
-Notification handle = 0x0018 value: 18 01 00 00
+Notification from command characteristic FFE3, value: 18 01 00 00
                                     |  +-----+ 3 bytes of power on time in minutes
                                     + "18" poewr-on time notification
 ```
 
 ### Request total consumption 
 ```
-char-write-req 18 17
-Notification handle = 0x0018 value: 17 00 00 00 00 00 00 00 00 00 00 00 00 34 15 00 00
+Write `17` to command characteristic FFE3
+Notification from command characteristic FFE3, value: 17 00 00 00 00 00 00 00 00 00 00 00 00 34 15 00 00
                                                                            +---------+ 4 bytes for consumption in Wh
 ```
 
 ### Reset recorded data 
 ```
-char-write-req 18 19
+Write `19` to command characteristic FFE3, then request `17` and `18`
 ```
+The application clear-history flow sends opcodes `19`, `17`, and `18`.
 
 ## Device masterdata
 
+The UUIDs are stable; ATT handles and returned values depend on the device.
+The values below are examples.
+
 ```
 char-read-uuid 00002a00-0000-1000-8000-00805f9b34fb
-handle: 0x0003   value: 57 69 54 20 50 6f 77 65 72 20 4d 65 74 65 72
+handle: device-specific   value: 57 69 54 20 50 6f 77 65 72 20 4d 65 74 65 72
 => WiT Power Meter
 
 char-read-uuid 00002a25-0000-1000-8000-00805f9b34fb
-handle: 0x0020   value: 53 4e 3a 20 30 30 30 30 30 30 00
+handle: device-specific   value: 53 4e 3a 20 30 30 30 30 30 30 00
 => SN: 000000
 
 char-read-uuid 00002a26-0000-1000-8000-00805f9b34fb
-handle: 0x0022   value: 46 2f 57 3a 20 56 30 31 2e 33 32 00
+handle: device-specific   value: 46 2f 57 3a 20 56 30 31 2e 33 32 00
 => F/W: V01.32
 
 char-read-uuid 00002a27-0000-1000-8000-00805f9b34fb
-handle: 0x0024   value: 48 2f 57 3a 20 56 30 30 2e 30 30 00
+handle: device-specific   value: 48 2f 57 3a 20 56 30 30 2e 30 30 00
 => H/W: V00.00
 
 char-read-uuid 00002a28-0000-1000-8000-00805f9b34fb
-handle: 0x0026   value: 53 2f 57 3a 20 56 30 31 2e 31 33 00
+handle: device-specific   value: 53 2f 57 3a 20 56 30 31 2e 31 33 00
 => S/W: V01.13
 
 char-read-uuid 00002a29-0000-1000-8000-00805f9b34fb
-handle: 0x0028   value: 57 69 74 74 65 63 68 20 43 6f 6d 70 61 6e 79 20 4c 74 64
+handle: device-specific   value: 57 69 74 74 65 63 68 20 43 6f 6d 70 61 6e 79 20 4c 74 64
 => Wittech Company Ltd
 ```
