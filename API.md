@@ -147,9 +147,10 @@ If countdown is running and you have subscribed for command notifications, you g
 ```
 Notification handle = 0x0018
 value: 
-06 ah mm
-|  |  + minutes in hex, 0 - 59 
-|  + action and hours in hex, hours 0 - 23
+06 ah mm ss
+|  |  |  + seconds, 0 - 59
+|  |  + minutes, 0 - 59
+|  + action and hours, hours 0 - 23
 |    Bit 8: 1 = turn on, 0 = turn off
 |    Bit 1 - 7: Hours
 + "06" for set countdown command
@@ -234,12 +235,17 @@ Write Request 0x0018
 Notification handle = 0x0018
 value:
 14 40 b0 04
-16 aa ww ww
+14 aa ww ww
 |  |  |  + Watt (high byte)
 |  |  + Watt (low byte)
 |  + Bit 8: 1 = turn off
 + "14" for standby notification
 ```
+
+The threshold is an unsigned little-endian value in milliwatts. For example,
+`0x0D48` represents `3.4 W`. The implementation writes
+`floor(threshold_in_watts * 1000)` and decodes the value by dividing it by
+`1000`.
 
 
 ## Realtime measurement
@@ -275,8 +281,7 @@ uv, ua, uw, up, uf define count of digits before comma
 2 -> 00.00
 3 -> 000.0
 4 -> 00000
-5 -> 0.000
-other: 0.0
+other: use the implementation formula below
 
 v - Voltage
 a - Ampere
@@ -287,7 +292,18 @@ f - Frequency
 ```
 **Note** Measured data is just in decimal instead of hex!
 
+The realtime scaling is selected by the corresponding `u*` byte in the
+packet; it is not calculated from the measured value's magnitude. The
+implementation decodes a field as `(hundreds * 100 + remainder) /
+10^(4 - u*)`. For example, `u* = 3` means one decimal place. This is
+separate from recorded measurements, whose raw values are always divided by
+`10.0`.
+
 ## Take snapshot w/o authorization
+
+This is a raw-device feature documented for reference. It is not implemented
+by the Python package, which obtains realtime measurements through the
+authenticated notification characteristic described above.
 
 ```
 gatttool -b D0:39:72:BB:AE:EC --char-read -a 0x15
@@ -316,13 +332,13 @@ see https://wiki.volkszaehler.org/hardware/channels/meters/power/wittech_witener
 ```
 Notification handle = 0x0018 value: 01 00 00 07 14 00 00 00 00 00 00 00 00 00 20 00 20 00
                                     |  |   | |  7     6     5     4     3     2     1  
-                                    |  |   | |  |     |     |     |     |     |     + R7: 32 Wh
-                                    |  |   | |  |     |     |     |     |     + R6: 32 Wh
-                                    |  |   | |  |     |     |     |     + R5: 0 Wh
-                                    |  |   | |  |     |     |     + R4: 0 Wh
-                                    |  |   | |  |     |     + R3: 0 Wh
-                                    |  |   | |  |     + R2: 0 Wh
-                                    |  |   | |  + R1: 20 Wh
+                                    |  |   | |  |     |     |     |     |     |     + R7: 3.2 Wh
+                                    |  |   | |  |     |     |     |     |     + R6: 3.2 Wh
+                                    |  |   | |  |     |     |     |     + R5: 0.0 Wh
+                                    |  |   | |  |     |     |     + R4: 0.0 Wh
+                                    |  |   | |  |     |     + R3: 0.0 Wh
+                                    |  |   | |  |     + R2: 0.0 Wh
+                                    |  |   | |  + R1: 2.0 Wh
                                     |  |   | + Avail. records in this notification
                                     |  +---+ Requested Timeframe (2 bytes)
                                     + "01" Notification for recorded data on hourly base
@@ -345,13 +361,13 @@ Notification handle = 0x0018 value: 01 00 00 07 14 00 00 00 00 00 00 00 00 00 20
 ```
 Notification handle = 0x0018 value: 02 00 00 07 14 00 00 00 00 00 00 00 00 00 20 00 20 00
                                     |  |   | |  7     6     5     4     3     2     1  
-                                    |  |   | |  |     |     |     |     |     |     + R7: 32 Wh
-                                    |  |   | |  |     |     |     |     |     + R6: 32 Wh
-                                    |  |   | |  |     |     |     |     + R5: 0 Wh
-                                    |  |   | |  |     |     |     + R4: 0 Wh
-                                    |  |   | |  |     |     + R3: 0 Wh
-                                    |  |   | |  |     + R2: 0 Wh
-                                    |  |   | |  + R1: 20 Wh
+                                    |  |   | |  |     |     |     |     |     |     + R7: 3.2 Wh
+                                    |  |   | |  |     |     |     |     |     + R6: 3.2 Wh
+                                    |  |   | |  |     |     |     |     + R5: 0.0 Wh
+                                    |  |   | |  |     |     |     + R4: 0.0 Wh
+                                    |  |   | |  |     |     + R3: 0.0 Wh
+                                    |  |   | |  |     + R2: 0.0 Wh
+                                    |  |   | |  + R1: 2.0 Wh
                                     |  |   | + Avail. records in this notification
                                     |  +---+ Requested Timeframe (2 bytes)
                                     + "02" Notification for recorded data on minute base
